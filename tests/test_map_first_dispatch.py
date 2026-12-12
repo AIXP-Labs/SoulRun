@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -88,6 +89,57 @@ def run_fixture(soulrun, agent, tmp_path, *, items=None, iterator="sys.assert('c
         assert index["nodes"]["Batch"]["status"] == "ACTIVE" and index["nodes"]["Batch"]["serves"] == 1
         assert index["current"] == {"name":"Batch","visit":1}
         yield core, dispatch, store, path, collection.CollectionConsumer(trace, "Batch", 1), program_sha
+
+
+def test_map_worker_keeps_process_identity_and_python_environment():
+    dispatch = host.engine("lib.map_first_dispatch")
+    before = os.environ.get("__PYVENV_LAUNCHER__")
+    code = (
+        "import json, os, sys; sys.path.insert(0, sys.argv[1]); import soulrun; "
+        "print(json.dumps([os.getpid(), sys.executable, sys.prefix, soulrun.__file__, sys.flags.isolated]))"
+    )
+    with dispatch._start_worker(code) as worker:
+        out, err = worker.communicate(timeout=15)
+        assert worker.returncode == 0 and not err
+        pid, exe, prefix, source, isolated = json.loads(out)
+        assert pid == worker.pid and isolated == 1
+        assert Path(exe) == Path(sys.executable) and Path(prefix) == Path(sys.prefix)
+        assert Path(source).parent == Path(host.__file__).parent
+    assert os.environ.get("__PYVENV_LAUNCHER__") == before
+
+
+@pytest.mark.parametrize("phase", ["iterator", "parent"])
+def test_wrong_pid_cannot_authorize_map_result(tmp_path, monkeypatch, phase):
+    dispatch = host.engine("lib.map_first_dispatch")
+    parent = host.engine("lib.map_parent_step")
+    real_start = dispatch._start_worker
+
+    def changed_pid(code):
+        child = real_start(code)
+        communicate = child.communicate
+
+        def receive(*args, **kwargs):
+            out, err = communicate(*args, **kwargs)
+            assert child.returncode == 0 and not err
+            reply = json.loads(out)
+            assert reply["pid"] == child.pid and reply["assertion"] is True
+            reply["pid"] += 1
+            return dispatch.dumps(reply).encode("utf-8"), err
+
+        child.communicate = receive
+        return child
+
+    monkeypatch.setattr(dispatch, "_start_worker", changed_pid)
+    path = tmp_path / "result.json"
+    build = dispatch.program_guard.current_build_digest()
+    pin = sha256(b"fixed claim").hexdigest()
+    if phase == "iterator":
+        result = dispatch._launch_once(path, pin, {"item": 2, "expression": "current_item == 2"}, build)
+    else:
+        operation = {"expression": "state.items != null", "context_snapshot": {"state": {"items": [2, 3]}}}
+        result = parent._launch(path, {"engine_build_sha256": build, "operation": operation}, pin)
+    assert result["state"] == "worker_unverified" and not result["responded"]
+    assert result["assertion"] is None and json.loads(path.read_bytes()) == result
 
 
 @pytest.mark.parametrize("item,expected,exit_code", [(2, "passed", 0), (3, "assertion_failed", 3)])

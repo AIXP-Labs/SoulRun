@@ -59,8 +59,9 @@ ARGUMENTS (all optional)
                without one; check that it was written. It does not untrack files, prevent forced inclusion or
                restrict access. Deleting the folder deletes the runs. (cache_dir is one run inside it.)
                Optional SOULRUN_MANAGED_CACHE_PARENT: an existing absolute directory outside cache trees.
-               The verified engine digest names the child root. Explicit roots must match; an empty parent
-               is invalid. This separates builds, not users. It does not migrate runs or change permissions.
+               The verified engine digest names the child root. Explicit roots must match. An empty
+               environment value is invalid; an existing empty parent directory is allowed. This separates
+               builds, not users. It does not migrate runs or change permissions.
   user_id, channel, model, host_fences, host_tools, human_turn, host_turn_id, origin_type
                what a host knows about the turn; a host reports its abilities truthfully. A turn that is not
                the human's (human_turn=False) never answers a gate: at a run waiting at one (WAITING_USER, even
@@ -130,9 +131,11 @@ ENGINE COMMANDS
   On a command line no host program shows the human the blocks the engine names by reference lines: you do.
   After each reply SoulRun prints their text under [SOULRUN FOR THE HUMAN]; print it on the screen, in full.
   soulrun --expand <reference> --cache-dir <run>     one block's text on request
-   Once the turn has a run, SoulRun attempts to move the --user-message-file into the run's folder. With
-   --keep-message-file or no run, the file stays; if the move fails, the file can remain at its original path.
-   Use standard input or a private file for sensitive text and check the original path.
+  With a run, SoulRun tries to move --user-message-file into the run's folder;
+  if the move fails, the file can remain at its original path. Use standard input or a private
+  file outside the cache root. If only that file blocks first use of the root, the CLI can move
+  it aside temporarily and try to restore it when no run starts. After interruption, check the original path
+  and private temporary storage. --keep-message-file skips both moves, not the nonempty-root check.
 
 THE BUSINESS PROGRAM
   soulrun --program --cache-dir <run>            the program the run is bound to, as JSON: main graph, node
@@ -143,13 +146,17 @@ THE BUSINESS PROGRAM
   In the slim form ctx.text gives the model the exact command line (this interpreter, this package).
 
 WHEN SOMETHING SEEMS MISSING
-  soulrun --doctor [--agent-dir DIR] [--soulrun-cache-dir DIR] [--no-slim-program | --inline-program]
-               checks the engine and its interface, the program form (from those switches, as a run reads
-               them) and the command line it gives the model, the python the model's shell finds (every engine
-               tool in the entry-path form, and sub-agents and a program's own python tools in every form, need
-               it: none on PATH is a FAIL in every form), time-zone data, the engine's own settings (CACHE_NUM:
-               how many runs are kept), the programs, soulrun_cache_dir and (Windows) path length, one line
-               each. It leaves nothing behind and runs no program.
+  soulrun --version          SDK and engine version labels, not a unique build identifier
+  soulrun --verify-engine    check installed files against the local manifest
+  soulrun --engine-info      compare installed_digest_now with a trusted engine digest; keep paths private
+  soulrun --doctor [--agent-dir DIR] [--soulrun-cache-dir DIR] [--slim-program | --no-slim-program]
+                   [--inline-program] [--json]
+               Checks the engine, program form, programs, run storage and model-side Python. A missing
+               python on PATH is a FAIL even in slim mode. Also checks time zones, engine settings
+               (including CACHE_NUM) and Windows path length. It starts no run. The write probe creates
+               a temporary file and attempts to remove it. For a missing root it tests only the nearest
+               existing parent, not future access or privacy. A Windows restricted token may still fail
+               to write to the new folder. Do not broaden permissions to work around this.
 
 RULES THAT NO COMMAND ENFORCES FOR YOU
   - A question for the human is shown as written; then stop and wait.

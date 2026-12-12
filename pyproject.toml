@@ -10,7 +10,7 @@ description = "SoulRun — the AISOP execution engine as one call: run AIAP prog
 license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [
-    { name = "AIXP Labs", email = "noreply@SoulRun.dev" },
+    { name = "SoulRun.dev", email = "noreply@SoulRun.dev" },
 ]
 keywords = ["ai", "agent", "aisop", "aiap", "aisp", "execution-engine", "soulrun"]
 classifiers = [

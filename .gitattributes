@@ -1,10 +1,24 @@
-# The bundled engine is verified byte for byte against src/soulrun/engine_manifest.json.
-# Keep every engine file exactly as tools/upgrade_engine.py brought it in, on every platform.
-/src/soulrun/soulrun_aiap/** -text
-# The generated files and the guide are written with LF and checked byte for byte: keep them LF on every
-# platform, so a Windows checkout with core.autocrlf does not turn them into CRLF.
+# Use LF for project text, including on a Windows checkout with core.autocrlf enabled.
+*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.txt text eol=lf
+*.typed text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf
+NOTICE text eol=lf
+
+# Explicit pins for generated files and the recorded host sample.
 /src/soulrun/engine_manifest.json text eol=lf
 /src/soulrun/engine_node.aisop.json text eol=lf
 /src/soulrun/_agent_text.py text eol=lf
 /src/soulrun/guide.txt text eol=lf
 /tests/soulbot_samples.json text eol=lf
+
+# Normalize the canonical source before importing it. Git must never transform the
+# bundled engine: its exact bytes are bound by src/soulrun/engine_manifest.json.
+/src/soulrun/soulrun_aiap/** -text !eol

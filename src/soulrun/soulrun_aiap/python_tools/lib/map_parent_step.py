@@ -1,15 +1,12 @@
 """One private native map-parent step after authentic iterator settlement."""
 
 import os
-from pathlib import Path
-import subprocess
 import sys
 
 from . import aisop_parse, map_first_dispatch as first, program_guard, stop_state, tool_faults
 from .run_store import dumps, sha256_bytes, strict_loads
 
 
-_SOURCE = Path(__file__).resolve().parents[4]
 _EXPRESSIONS = {'state.items != null', 'state.items == null'}
 _TEXT = {f"sys.assert('{expression}')": expression for expression in _EXPRESSIONS}
 _EXPLICIT_OUTPUT = "Emit the ordered map aggregate as this node's sole output."
@@ -193,8 +190,7 @@ def _launch(result_path, claim, claim_sha):
     result = dict(schema_version=1, claim_sha256=claim_sha, launched=False, pid=None, exit_code=None,
                   responded=False, assertion=None, state='spawn_failed', stdout_sha256=None, stderr_sha256=None)
     try:
-        worker = subprocess.Popen([sys.executable, '-I', '-B', '-X', 'utf8', '-c', _WORKER, str(_SOURCE)],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        worker = first._start_worker(_WORKER)
     except OSError:
         first._write_exclusive(result_path, result)
         return result

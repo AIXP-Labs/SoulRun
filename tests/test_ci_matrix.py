@@ -36,8 +36,16 @@ def _assert_matrix(workflow: str) -> None:
     assert "    timeout-minutes: 40\n" in source
     assert f"    {PACKAGE_TIMEOUT}\n" in package
     assert '          python-version: "3.12"\n' in package
-    assert '          SOULRUN_TEST_INSTALLED: "1"\n' in package
     assert "python -m twine check --strict dist/*" in package
+    installed, marker, step = package.partition("      - name: Verify Map workers under the Windows venv launcher\n")
+    assert marker and '          SOULRUN_TEST_INSTALLED: "1"\n' in installed
+    assert "if: runner.os == 'Windows'" in step and 'SOULRUN_TEST_INSTALLED: "1"' in step
+    assert 'python -m venv "$RUNNER_TEMP/map-venv"' in step
+    assert 'py="$RUNNER_TEMP/map-venv/Scripts/python.exe"' in step
+    assert '"$py" -m pip install "$(ls dist/*.whl)[dev]"' in step
+    assert 'assert sys.prefix != sys.base_prefix' in step
+    assert ('"$py" -m pytest -rs tests/test_map_first_dispatch.py tests/test_map_first_settlement.py '
+            'tests/test_bounded_map_owner.py tests/test_bounded_map_pair_owner.py') in step
     assert "permissions:\n  contents: read\n" in workflow
 
 
@@ -64,6 +72,9 @@ def test_ci_parallel_runner_is_development_only_and_keeps_the_per_test_timeout()
     ("filter_suite", TEST_COMMAND, TEST_COMMAND + " -k smoke"),
     ("wrong_platform", "runner.os == 'Windows'", "runner.os == 'Linux'"),
     ("wrong_package_budget", PACKAGE_TIMEOUT, "timeout-minutes: 20"),
+    ("no_venv", "python -m venv", "echo venv"),
+    ("no_venv_test", '"$py" -m pytest', 'python -m pytest'),
+    ("venv_source_fallback", 'SOULRUN_TEST_INSTALLED: "1"\n        run: |', 'SOULRUN_TEST_INSTALLED: "0"\n        run: |'),
     ("source_fallback", 'SOULRUN_TEST_INSTALLED: "1"', 'SOULRUN_TEST_INSTALLED: "0"'),
     ("retained_checkout_credentials", "persist-credentials: false", "persist-credentials: true"),
 ])

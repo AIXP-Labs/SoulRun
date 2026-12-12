@@ -308,4 +308,3 @@ def test_post_index_drift_cannot_return_second_owner(claimed, monkeypatch):
     _exact_refusal(FENCED, holder.serve)
     _exact_refusal(HANDOFF_UNAVAILABLE, lambda: _recover(store, source, observed, _never_consume))
     assert _files(store) == after and _sync_commits(core, store) == []
-

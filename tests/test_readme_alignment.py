@@ -197,9 +197,9 @@ def test_first_call_stops_before_recording_an_unresolved_menu(page, soulrun, mon
 
 def test_readme_public_entry_points_stay_aligned():
     expected = {
-        "README.md": ("[Current Verification](#soulrun-102-local-qualification)", "session_id` is not authentication",
+        "README.md": ("[Current Verification](#soulrun-103-local-qualification)", "session_id` is not authentication",
                       "Raw JUnit reports", "183 passed", "does not establish hosted"),
-        "README_CN.md": ("[当前验收](#soulrun-102-本地验收范围)", "session_id` 不是身份认证",
+        "README_CN.md": ("[当前验收](#soulrun-103-本地验收范围)", "session_id` 不是身份认证",
                          "原始 JUnit 报告", "183 项通过", "不证明远端"),
     }
     for name, snippets in expected.items():

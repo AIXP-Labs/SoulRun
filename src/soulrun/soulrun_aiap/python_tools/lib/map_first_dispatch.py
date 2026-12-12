@@ -449,6 +449,23 @@ def _commit_settlement_locked(store, index, consumer, proof, parent_receipt_sha2
         return result
 
 
+def _start_worker(code):
+    executable = sys.executable
+    env = None
+    if sys.platform == "win32" and sys.implementation.name == "cpython" and sys.prefix != sys.base_prefix:
+        # As in multiprocessing.popen_spawn_win32, keep the venv but own the
+        # interpreter process, not the redirector that would report a different PID.
+        base = getattr(sys, "_base_executable", None)
+        if not base or not Path(base).is_absolute() or not Path(executable).is_absolute():
+            raise OSError("Missing absolute virtual environment interpreter path")
+        if os.path.normcase(base) != os.path.normcase(executable):
+            env = os.environ.copy()
+            env["__PYVENV_LAUNCHER__"] = executable
+            executable = base
+    return subprocess.Popen([executable, "-I", "-B", "-X", "utf8", "-c", code, str(_WORKER_SOURCE)],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+
 def _launch_once(result_path, claim_sha, operation, build):
     request = {"engine_build_sha256": build, "claim_sha256": claim_sha, "expression": operation["expression"], "item": operation["item"]}
     typed = "output_step" in operation
@@ -458,8 +475,7 @@ def _launch_once(result_path, claim_sha, operation, build):
     result = dict(schema_version=2 if typed else 1, claim_sha256=claim_sha, launched=False, pid=None, exit_code=None,
                   responded=False, assertion=None, state="spawn_failed", stdout_sha256=None, stderr_sha256=None)
     try:
-        worker = subprocess.Popen([sys.executable, "-I", "-B", "-X", "utf8", "-c", _WORKER_CODE, str(_WORKER_SOURCE)],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        worker = _start_worker(_WORKER_CODE)
     except OSError:
         _write_exclusive(result_path, result)
         return result

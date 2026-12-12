@@ -3,10 +3,28 @@
 All notable user-facing changes to SoulRun are documented in this file.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
-SoulRun follows Semantic Versioning; its engine carries a version of its own (`soulrun.ENGINE_VERSION`), which
-changes only when the engine does. The version promises SoulRun's own surface; what the engine makes (`ctx.data`,
-the modules `host.engine()` reaches, the inside of the dicts the host doors return, the engine's error codes, the
-files inside a run) changes with the engine version and is outside it ([GOVERNANCE.md](GOVERNANCE.md#versioning)).
+SoulRun follows Semantic Versioning for the SDK surface described in [GOVERNANCE.md](GOVERNANCE.md#versioning).
+The engine has a separate version (`soulrun.ENGINE_VERSION`). Two builds can share an engine version
+without sharing a digest. Check the build before resuming work. Engine-specific data, module
+internals, error codes and run files are outside the SDK compatibility promise.
+
+<a id="103---unreleased"></a>
+
+## [1.0.3] - Released (2026-12-12)
+
+- **EN** In a Windows CPython virtual environment, bounded Map now starts the actual Python worker
+  directly while retaining the virtual environment. Iterator and parent receipts must still match the
+  launched PID, claim, engine build and exit status. No relaunch on an unverified result.
+- **中文** Windows CPython 虚拟环境中的有界 Map 直接启动实际解释器，保留虚拟环境。迭代项和父步骤仍核验
+  启动的进程号、派发声明、引擎构建和退出状态。无法确认结果时不重派。
+- **EN** Project text now uses LF on Windows and Unix. The bundled engine is imported from its LF
+  source and still checked byte for byte. This does not rewrite input, messages or run records.
+- **中文** Windows 和 Unix 下的项目文本统一使用 LF。随包内核从 LF 规范源导入，仍逐字节核验。
+  不改写输入、消息或运行记录。
+- **EN** SDK 1.0.3 keeps engine version 1.0.3 but changes its build digest. Leave unfinished runs with
+  their original build and cache root. The [1.0.2 upgrade rules](#102---released-2026-12-12) still apply.
+- **中文** SDK 1.0.3 仍带内核 1.0.3，但构建摘要已变。未完成的运行须保留原构建和原缓存根，
+  [1.0.2 升级规则](#102---released-2026-12-12) 仍适用。
 
 <a id="102---unreleased"></a>
 

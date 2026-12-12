@@ -9,7 +9,7 @@ authoritative when several documents describe the same behavior.
 |---|---|
 | What SoulRun is, how to call it, every argument, known limits | [`README.md`](../README.md) and [`README_CN.md`](../README_CN.md) |
 | Install, build, package, or publish (in Chinese) | [`INSTALL.md`](../INSTALL.md) |
-| Use SoulRun in depth (in Chinese): parameters, `Ctx`, doubts, error codes, host doors, `--doctor` | [`GUIDE.md`](../GUIDE.md) |
+| Use SoulRun in depth (in Chinese): parameters, `Ctx`, doubts, common errors, host interfaces, `--doctor` | [`GUIDE.md`](../GUIDE.md) |
 | Dependency versions, Python matrix, the engine, upgrade policy | [`DEPENDENCIES.md`](../DEPENDENCIES.md) and [`DEPENDENCIES_CN.md`](../DEPENDENCIES_CN.md) |
 | Security and deployment boundaries (English and Chinese) | [`SECURITY.md`](../SECURITY.md) |
 | Contribute, report a problem, or bring a newer engine in | [`CONTRIBUTING.md`](../CONTRIBUTING.md) and [`CONTRIBUTING_CN.md`](../CONTRIBUTING_CN.md) |
@@ -18,7 +18,7 @@ authoritative when several documents describe the same behavior.
 | SoulBot on SoulRun: how its agents and host are wired, and the rules a host keeps | [`guide/02-soulbot-integration.md`](guide/02-soulbot-integration.md) |
 | Host examples | [`examples/README.md`](../examples/README.md) |
 | Release history | [`CHANGELOG.md`](../CHANGELOG.md) |
-| SDK 1.0.2 / engine 1.0.3: local scope and upgrade rules | [English](../README.md#soulrun-102-local-qualification), [中文](../README_CN.md#soulrun-102-本地验收范围), [changes](../CHANGELOG.md#102---released-2026-12-12) |
+| SDK 1.0.3 / engine 1.0.3: local scope and upgrade rules | [English](../README.md#soulrun-103-local-qualification), [中文](../README_CN.md#soulrun-103-本地验收范围), [changes](../CHANGELOG.md#103---released-2026-12-12), [upgrade](../CHANGELOG.md#102---released-2026-12-12) |
 | Earlier 1.0.1 record: local tests, skips, inheritance and untested scope | [English](../README.md#soulrun-101-local-qualification) and [中文](../README_CN.md#soulrun-101-本地验收范围) |
 | V1.0.0 release notes: the engine it carries, the results verified for it, and what it does not claim | [`release-1.0.0.md`](release-1.0.0.md) |
 | Dated runtime/artifact evidence, skip accounting, inherited cases and untested paths (English and Chinese) | [`verification-1.0.0.md`](verification-1.0.0.md) |
@@ -62,8 +62,9 @@ Contract changes need their own review; add regression coverage for executable f
   check. The engine is never edited by hand. Its own Markdown (`AIAP.md`, `README.md`) belongs to the engine and is
   outside the documentation gate.
   That exclusion preserves canonical bytes; it does not exempt shipped text from privacy review.
-  For build identity, use `python -m soulrun --version` and `python -m soulrun --verify-engine` in the host
-  interpreter. In this snapshot, the engine README, NOTICE, agent-card description and part of the AIAP prose
+  In the host interpreter, use `python -m soulrun --version` for labels and `python -m soulrun --verify-engine`
+  for local integrity. Compare `installed_digest_now` from `python -m soulrun --engine-info` with the trusted
+  engine digest for the intended build. The engine README, NOTICE, agent-card description and part of the AIAP prose
   still mention older builds. The project version fields identify engine `1.0.3`. `AIAP V1.0.0` denotes
   the protocol, not the SDK or engine version. Keep `agent_card.json` with the verified resources.
 - `src/soulrun/guide.txt` is the standalone guide shipped to callers, not generated from `GUIDE.md`.
@@ -79,7 +80,7 @@ Contract changes need their own review; add regression coverage for executable f
 - SoulRun's version in the documents' version lines (the footers, the contribution guides' stage lines, the opening
   lines of GUIDE and INSTALL) is set together with the package version by
   `python tools/check_docs.py --set-version X.Y.Z`. The engine's version in the documents' engine-version lines
-  (DEPENDENCIES in both languages, the opening line of GUIDE) is written by `tools/upgrade_engine.py` and checked
+  (both dependency and contribution guides, and the opening line of GUIDE) is written by `tools/upgrade_engine.py` and checked
   against the engine manifest. Other mentions of a version, such as those in the release notes and the CHANGELOG,
   are changed by hand.
 - Run data (`.soulrun_cache/`, `.execution_cache/`, `.soulrun/`), kept engines
@@ -131,7 +132,7 @@ Before merging documentation changes:
 |---|---|
 | SoulRun 是什么、怎么调用、每个参数、已知限制 | [`README.md`](../README.md) 与 [`README_CN.md`](../README_CN.md) |
 | 安装、构建、打包或发布（中文） | [`INSTALL.md`](../INSTALL.md) |
-| 深入使用（中文）：参数、`Ctx`、疑惑、错误代码、宿主入口、`--doctor` | [`GUIDE.md`](../GUIDE.md) |
+| 深入使用（中文）：参数、`Ctx`、疑惑、常见错误、宿主入口、`--doctor` | [`GUIDE.md`](../GUIDE.md) |
 | 依赖版本、Python 矩阵、引擎、升级策略 | [`DEPENDENCIES.md`](../DEPENDENCIES.md) 与 [`DEPENDENCIES_CN.md`](../DEPENDENCIES_CN.md) |
 | 安全与部署边界（中英） | [`SECURITY.md`](../SECURITY.md) |
 | 贡献、报告问题、换进新引擎 | [`CONTRIBUTING.md`](../CONTRIBUTING.md) 与 [`CONTRIBUTING_CN.md`](../CONTRIBUTING_CN.md) |
@@ -140,7 +141,7 @@ Before merging documentation changes:
 | SoulBot 接 SoulRun：代理和宿主怎样接、宿主要守的规矩 | [`guide/02-soulbot-integration.md`](guide/02-soulbot-integration.md) |
 | 宿主示例 | [`examples/README.md`](../examples/README.md) |
 | 发布历史 | [`CHANGELOG.md`](../CHANGELOG.md) |
-| SDK 1.0.2 / 内核 1.0.3：本地范围和升级规则 | [English](../README.md#soulrun-102-local-qualification)、[中文](../README_CN.md#soulrun-102-本地验收范围)、[变更记录](../CHANGELOG.md#102---released-2026-12-12) |
+| SDK 1.0.3 / 内核 1.0.3：本地范围和升级规则 | [English](../README.md#soulrun-103-local-qualification)、[中文](../README_CN.md#soulrun-103-本地验收范围)、[变更记录](../CHANGELOG.md#103---released-2026-12-12)、[升级](../CHANGELOG.md#102---released-2026-12-12) |
 | 较早的 1.0.1 记录：本地测试、跳过、继承与未验范围 | [English](../README.md#soulrun-101-local-qualification)与[中文](../README_CN.md#soulrun-101-本地验收范围) |
 | V1.0.0 发布说明：带着的引擎、为它验证过的结果、它不声称的东西 | [`release-1.0.0.md`](release-1.0.0.md) |
 | 带日期的运行头/制品证据、skip核算、继承用例和未验路径（中英） | [`verification-1.0.0.md`](verification-1.0.0.md) |
@@ -180,8 +181,9 @@ Before merging documentation changes:
 - `src/soulrun/soulrun_aiap/` 是 SoulRun 的引擎，只经 `tools/upgrade_engine.py` 换进来：canonical 来源逐字节保留，只有显式选中的
   legacy 来源经 `tools/clean_engine.py` 清洗；按来源分支的发布检查是 `tools/sync_engine.py --check-release`，它不豁免 legacy
   历史检查。引擎从不手改；它自带的 Markdown（`AIAP.md`、`README.md`）属于引擎，不在文档门禁范围内。
-  保留规范字节并不豁免随包文字的隐私审查。用宿主实际使用的解释器执行 `python -m soulrun --version` 和
-  `python -m soulrun --verify-engine` 核对构建。内核 README、NOTICE、代理卡描述和 AIAP 的部分正文仍提到旧构建。
+  保留规范字节并不豁免随包文字的隐私审查。用宿主实际使用的解释器执行 `python -m soulrun --version` 核对版本，
+  用 `python -m soulrun --verify-engine` 核对本地完整性。再将 `python -m soulrun --engine-info` 中的
+  `installed_digest_now` 与目标构建的可信内核摘要比对。内核 README、NOTICE、代理卡描述和 AIAP 的部分正文仍提到旧构建。
   项目版本字段对应内核 `1.0.3`，`AIAP V1.0.0` 是协议版本，不是 SDK 或内核版本。
   `agent_card.json` 属于受校验的内核资源，须完整保留。
 - `src/soulrun/guide.txt` 是随包交给调用者的独立使用说明，不是从 `GUIDE.md` 生成。改维护指南不会悄悄更新已装说明。
@@ -191,7 +193,7 @@ Before merging documentation changes:
   `tools/record_soulbot_samples.py` 记在 `tests/soulbot_samples.json`。
 - `src/soulrun/engine_node.aisop.json` 由 `tools/build_engine_node.py` 从引擎生成。改源头或生成器，再重新生成；不手改生成物。
 - 文档里标 SoulRun 版本的那几行（页脚、贡献指南的阶段行、GUIDE 和 INSTALL 的开头一行）和包版本一起由
-  `python tools/check_docs.py --set-version X.Y.Z` 改；文档里标引擎版本的那几行（中英两份 DEPENDENCIES、GUIDE 的开头一行）由
+  `python tools/check_docs.py --set-version X.Y.Z` 改；文档里标引擎版本的那几行（中英文依赖表和贡献指南、GUIDE 的开头一行）由
   `tools/upgrade_engine.py` 写入，并对照引擎清单检查。别处提到的版本（比如发布说明和 CHANGELOG 里的）手工改。
 - 运行数据（`.soulrun_cache/`、`.execution_cache/`、`.soulrun/`）、保留的旧引擎（`.engine_backups/`）和构建输出（`dist/`、`build/`）
   不是公开文档，必须不提交；ignore规则存在不证明该政策已被遵守。

@@ -3,7 +3,7 @@
 | File | Shows | Calls a model? |
 | --- | --- | --- |
 | [minimal_host.py](minimal_host.py) | the whole loop of a host around SoulRun in one page: one call; a question SoulRun asks (`ctx.doubt`) shown to the human without asking a model; otherwise the opening instruction (`ctx.system_prompt`), `ctx.text` and the human's words handed to a model - for `program` and `text_only` turns alike; the reply shown with the engine's references expanded (`host.expand_refs`); the turn recorded (`host.after_turn`) | no — the model is a stand-in |
-| [soulacp_host.py](soulacp_host.py) | the "program door": the same loop with a real command-line model program reached through SoulACP; one conversation id is given to both layers (`session_id` for SoulRun, `user_id` for SoulACP) | **yes, when run as a program** — the tests drive it with a stand-in session |
+| [soulacp_host.py](soulacp_host.py) | The same loop with a model CLI through SoulACP. The conversation ID is used as SoulRun's `session_id` and SoulACP's `user_id`. | **Can call a real model** for a model turn. Tests use a stand-in. |
 
 Install SoulRun, then set `EXAMPLES` to the absolute path of this source directory. Run the scripts from an
 agent folder (one that holds `aiap/` or `aisp/`). Read a UTF-8 file or standard input; do not put private text in
@@ -13,7 +13,7 @@ the command line. The last command also requires SoulACP and a configured model 
 python "$EXAMPLES/minimal_host.py"                  # no message: the guide
 python "$EXAMPLES/minimal_host.py" message.txt      # one turn, using a stand-in
 python "$EXAMPLES/minimal_host.py" - < message.txt  # or from standard input
-python "$EXAMPLES/soulacp_host.py" --provider claude --model claude-acp/sonnet message.txt
+python "$EXAMPLES/soulacp_host.py" --provider claude --model claude-acp/sonnet --conversation demo-acp message.txt
 ```
 
 Blank input prints local help without querying a model. Both examples print the expanded reply and flush stdout
@@ -22,12 +22,16 @@ saves a transcript. These small examples reserve `⟦engine:` for engine referen
 after expansion they stop rather than claim delivery. A real UI must await its own delivery result;
 writing to stdout is not a browser receipt.
 
-When a turn ends at a question, run again with the human's actual answer in the file and the same conversation
-id. `minimal_host.py` uses `example`; `soulacp_host.py` takes `--conversation` (default `example`). Use a
-different id for unrelated conversations. The stand-in does not execute a program to completion.
+The scripts read the file themselves and pass text to the SDK. They do not move the file as the
+SoulRun CLI normally does. If a gate is waiting, put the human's actual answer in a private file
+and use the same agent directory and conversation ID. Never treat the ID as authentication.
 
-- SoulACP is not a dependency of SoulRun. `soulacp_host.py` imports it only when the file is run as a program, and
-  running it calls a real model and uses that model's quota.
+- `minimal_host.py` uses the fixed ID `example` on the command line. Use a separate agent directory
+  for an unrelated demo. The stand-in does not execute a program to completion.
+- `soulacp_host.py` defaults to the same ID. The example above uses `--conversation demo-acp`
+  to avoid resuming the other example's work. Nonblank input opens a SoulACP session. A pre-run
+  question is displayed locally; a model query may consume quota. SoulACP is optional and not
+  installed by SoulRun.
 - Neither example reports sub-agents through the sub-agent doors of `soulrun.host` (see the README's
   [For Hosts](../README.md#for-hosts)), so both tell the engine that their model starts none
   (`host_tools={"agent": False}`), whatever the provider. Inline execution is possible only where allowed;

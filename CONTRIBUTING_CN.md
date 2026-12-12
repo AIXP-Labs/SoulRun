@@ -10,9 +10,9 @@
 >
 > 此政策未来会重新审视。
 
-> **阶段状态（V1.0.2）**
+> **阶段状态（V1.0.3）**
 >
-> SoulRun 当前版本：V1.0.2，见[变更记录](CHANGELOG.md#102---released-2026-12-12)；内置引擎版本为 1.0.3。下方流程描述的是**目标**开发模型。初期决策由 AIXP Labs 核心维护者做出；社区讨论窗口将随贡献者基数增长而扩大。
+> SoulRun 当前版本：V1.0.3，见[变更记录](CHANGELOG.md#103---released-2026-12-12)；内置引擎版本为 1.0.3。下方流程描述的是**目标**开发模型。初期决策由 AIXP Labs 核心维护者做出；社区讨论窗口将随贡献者基数增长而扩大。
 
 ## 如何贡献
 
@@ -98,8 +98,11 @@ python tools/upgrade_engine.py --from <引擎目录> --engine-version <X.Y.Z>
 - 行长：选用的 Ruff 规则不检查行长；跟周围的代码保持一致
 - 公开函数和类必须有 docstring
 - 禁止 wildcard imports
-- 没有任何测试会调用模型：需要模型的地方，由测试向引擎提交模型会提交的那种内容；测试都在 pytest 的临时目录里进行，
-  不往仓库里写任何东西
+- 测试不调用模型。用合成输入，将运行数据写入 pytest 临时目录。工具缓存和覆盖率文件仍可能出现在检出目录里，
+  不要把它们放进发布材料。
+
+项目文本使用 LF 换行，非空文件末尾只保留一个换行。项目元数据测试检查原始字节，也检查随包内核。
+内核换行只能在规范源中修正，再通过升级工具导入。Git 不得转换完整性清单绑定的字节。
 
 维护者执行的检查和 `.github/workflows/ci.yml` 里 `test` 任务相同（Ubuntu 和 Windows，Python 3.11 到 3.15）：
 
@@ -122,23 +125,25 @@ SoulRun 自己代码的覆盖率（配置在 `pyproject.toml`：`src/soulrun`，
 再 `python -m coverage report`。这样量不到 `tools/` 下的工具：配置只包含 `src/soulrun`，而且有几组工具的测试是把仓库复制到
 临时目录、在另一个进程里运行工具。
 
-安装包相关的变更还必须执行（同一个工作流的 `package` 任务在 Ubuntu 和 Windows、Python 3.12 上做这些检查）：
+改动安装包时用 Python 3.12 和新的输出目录。下面是 Ubuntu 的 Bash 示例，每步失败都应停止。
+Windows 见[构建与产物验证](INSTALL.md#七构建与产物验证)中的 PowerShell 示例。
 
 ```bash
 python -m pip install -e ".[release]"
-python -m build
-python tools/check_dist.py
-python -m twine check --strict dist/*
+python -m build --outdir release-dist
+python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+python -m twine check --strict release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
 check=$(mktemp -d) || exit 1
 python -m venv "$check"
-"$check/bin/python" -m pip install "dist/soulrun-1.0.2-py3-none-any.whl[dev]"
+"$check/bin/python" -m pip install "release-dist/soulrun-1.0.3-py3-none-any.whl[dev]"
 "$check/bin/python" -m soulrun --version
 "$check/bin/python" -m soulrun --verify-engine
 SOULRUN_TEST_INSTALLED=1 "$check/bin/python" -m pytest -rs
 ```
 
-这组 Bash 命令要求构建前 `dist/` 为空。PowerShell 写法见[安装指南](INSTALL.md)第七节，将其中的 `release-dist/`
-替换成 `dist/`。每步失败都应停止，wheel 文件名应与本次构建一致。
+CI 在干净的检出目录中运行 `python -m twine check --strict dist/*`。本地应按文件名只检查本次两个制品，
+避免混入旧包。Windows 打包任务跑完安装态全量后，还会用独立虚拟环境的 Python 启动器单独验证 Map。
+须先确认 `sys.prefix != sys.base_prefix`，只调用基础解释器不能覆盖这条路径。
 
 下面任何一种情况，`tools/check_dist.py` 都会报错：wheel 里带了 SoulRun 自己的文件和引擎文件以外的东西，或者带的引擎文件
 不正好是清单里「随包安装」的那一批（每个都对得上记下的 SHA-256）；出现了运行时依赖；安装包里有缓存、运行数据或存放密钥的
@@ -152,7 +157,7 @@ SoulRun 自己的文件有一项测试在查，文档由 `tools/check_docs.py` �
 额外的非秘密标识、不把它们写进源码，可在运行时传进去：
 
 ```bash
-SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py
+SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
 ```
 
 命令历史和进程环境可能保留值，示例里绝不放真实令牌。ignore 不移除已跟踪文件，也不替代内容审查。
@@ -173,7 +178,7 @@ SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py
 - 保持统一的页脚：README 一对以 AIXP Labs 项目表、免责声明、许可证一行和公理 0 一节结尾；政策类文档以公理 0 那一行结尾，
   并保留 SoulBot 的章节标题（SoulRun 换了说法或用不上的少数几节除外）。`python tools/check_docs.py --set-version X.Y.Z`
   一步改好包里的版本和文档里标 SoulRun 版本的那几行（页脚、上面的阶段行、GUIDE 和 INSTALL 开头）；引擎版本由
-  `tools/upgrade_engine.py` 写进 DEPENDENCIES（中英两份）和 GUIDE 开头那一行。文档里别处提到的版本号要手动改。
+  `tools/upgrade_engine.py` 写进中英文依赖表和贡献指南，以及 GUIDE 的开头。其余版本引用（包括制品名和链接）须手工核对。
   `tools/check_docs.py` 两种版本行都查，`tests/test_docs.py` 把页脚和政策文档的章节与 SoulBot 的比对。
 - 测试数量必须标注日期，并与支持版本政策或行为保证分开表述。
 - 不得发布凭据、用户数据、本机绝对路径、运行数据或含隐私内容的截图。
@@ -206,4 +211,4 @@ Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. www.soulrun.dev

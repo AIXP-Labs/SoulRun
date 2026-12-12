@@ -8,11 +8,14 @@ it. Nothing in this repository changes SoulBot.
 This is a reference integration for opted-in agents, based on recorded host wiring, not an assertion that
 every SoulBot release or live installation has these exact internals. The code below is a skeleton with
 host-provided names and omitted plumbing, not a standalone runnable agent. Verify that framework version's
-own interfaces before adapting it. Use the Python interpreter that runs the host to check the imported
-`soulrun.__file__`, then run `python -m soulrun --version` and `python -m soulrun --verify-engine` with that
-interpreter. SDK 1.0.2 bundles engine 1.0.3; this does not change a different installed host.
-Keep import paths and full diagnostic output private. SoulRun manages execution, the host manages
-presentation and session access, and the connection layer communicates with the model.
+own interfaces before adapting it. Check the loaded `soulrun.__file__` inside the host process.
+In the same environment run `python -m soulrun --version`, `python -m soulrun --verify-engine` and
+`python -m soulrun --engine-info`. Compare `installed_digest_now` with the expected digest.
+SDKs 1.0.2 and 1.0.3 both report engine 1.0.3; their digests differ. A successful terminal check
+does not prove which copy a running service has imported. Keep paths and diagnostic output private.
+
+SoulRun manages execution, the host manages presentation and session access, and the connection
+layer communicates with the model.
 
 ## The agent (`agent.py`)
 
@@ -92,6 +95,12 @@ use the same resolved root for serving, expanding references, recording delivery
 
 ## Rules a host must keep
 
+- **Separate display from storage.** Expand references for the authorized conversation. If a menu
+  cannot be resolved or shown, do not record delivery. After successful display, an SDK host that
+  keeps no transcript passes `response_persisted=False` to `host.after_turn`. This flag describes
+  storage, not whether the user saw the menu. Do not also process the same turn through a second
+  set of callbacks.
+
 - **One engine per process.** The engine's tools use plain top-level module names (`lib`, `prepare_cache`, ...). An
   agent that still carries its own engine folder (directory mode) loads those names from there; SoulRun then refuses
   to load beside it (`ENGINE_NAME_CLASH`) instead of mixing two engines. A host should treat that as the failure of
@@ -161,4 +170,4 @@ engine blocks itself, about 200 lines. Now the program is SoulRun's, the runs ar
 engine's runs in `.execution_cache/`, SoulRun's own small records beside them in `.soulrun/`), and `agent.py` calls
 `soulrun(...)`. The default program form is slim; `slim_program=False` selects the entry-path form. Neither form
 migrates old runs or makes different builds interchangeable. See the README's
-[local qualification](../../README.md#soulrun-102-local-qualification) for the tested scope.
+[local qualification](../../README.md#soulrun-103-local-qualification) for the tested scope.

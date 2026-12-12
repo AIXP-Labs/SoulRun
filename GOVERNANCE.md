@@ -91,9 +91,10 @@ Changes to SoulRun follow Semantic Versioning (SemVer):
 version also exposes opt-in host interfaces and tightens cancellation of unfinished runs. In particular,
 even an explicit cancellation cannot end a run owned by another or unknown engine build. Preserve the
 original environment for that run. See [upgrade and compatibility](CHANGELOG.md#102---released-2026-12-12).
-This note describes this release, not a general exemption from the policy above.
+These upgrade rules still apply in SDK 1.0.3. Both SDK releases report engine 1.0.3 but use
+different engine builds. This is not a general exemption from the policy above.
 
-The promise covers SoulRun's own surface only. What the engine makes changes with the engine version and is
+The promise covers SoulRun's own surface only. Engine-specific details can vary by build and are
 outside it:
 
 - `ctx.data`, the engine's own answer, handed over as it is
@@ -106,18 +107,18 @@ The experimental second-stage form (`inline_program`) is outside it too, and so 
 own texts, which follows the engine as the two are improved together. A new engine is always recorded in
 [CHANGELOG.md](CHANGELOG.md), so a host that reads any of these knows when to check again.
 
-The engine carries its own version (`soulrun.ENGINE_VERSION`), which changes only when the engine does. Every 1.x
+The engine version (`soulrun.ENGINE_VERSION`) is separate from the SDK version. Every 1.x
 engine preserves its inherited feature set; this does not guarantee execution or interpretation of every
-historical record format. A version number alone does not identify an engine build: the manifest's digest does
-(`soulrun --engine-info` shows it). An unfinished run is continued only by the exact engine build that began it;
-a run begun under another build, even one with the same version, is not continued: a human turn is asked about
-it, a machine turn is refused (see the README's section on the engine).
+historical record format. Compare the engine digest, not just the version. `soulrun --engine-info`
+shows the recorded and computed digests. A different or unknown build can neither continue nor end
+an unfinished run: a human turn gets a non-endable question and a machine turn is refused. Return
+to the original complete environment to act on that run.
 
 `python tools/check_docs.py --set-version X.Y.Z` sets SoulRun's version in the package and in the documents'
 version lines (the footers, the contribution guides' stage lines, the opening lines of GUIDE and INSTALL).
 `tools/upgrade_engine.py --engine-version` names the version of the engine being brought in (a canonical engine
-must already carry it) and writes it in the documents' engine-version lines (DEPENDENCIES, in both languages, and
-the opening line of GUIDE). Any other mention of a version in the documents (such as the README's test baseline,
+must already carry it) and writes the engine version in the designated lines of the dependency and
+contribution guides in both languages and the opening line of GUIDE. Other version references (such as the README's test baseline,
 the release notes and the CHANGELOG) is changed by hand. Changes are recorded in
 [CHANGELOG.md](CHANGELOG.md).
 
@@ -166,7 +167,7 @@ code change or discussing a contribution is not operational authorization.
 Even when a version stays fixed, changed source, README metadata or package
 bytes require their own evidence. Preserve prior artifacts and identify new ones by SHA-256; unchanged runtime
 files do not qualify new documentation or imply that an old artifact contains it. See
-[current verification scope](README.md#soulrun-102-local-qualification). No documentation edit authorizes publication or deployment.
+[current verification scope](README.md#soulrun-103-local-qualification). No documentation edit authorizes publication or deployment.
 
 ## Communication
 
@@ -179,4 +180,4 @@ files do not qualify new documentation or imply that an old artifact contains it
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. www.soulrun.dev

@@ -10,9 +10,9 @@ Thank you for your interest in contributing to SoulRun!
 >
 > This policy may be revisited in the future.
 
-> **Stage Status (V1.0.2)**
+> **Stage Status (V1.0.3)**
 >
-> SoulRun's current version: V1.0.2, as recorded in the [changelog](CHANGELOG.md#102---released-2026-12-12); the bundled engine is version 1.0.3. The processes below describe the *target* development model. Initial decisions are made by AIXP Labs core maintainers; community discussion period scales as the contributor base grows.
+> SoulRun's current version: V1.0.3, as recorded in the [changelog](CHANGELOG.md#103---released-2026-12-12); the bundled engine is version 1.0.3. The processes below describe the *target* development model. Initial decisions are made by AIXP Labs core maintainers; community discussion period scales as the contributor base grows.
 
 ## How to Contribute
 
@@ -111,8 +111,12 @@ test together.
 - Line length: the selected Ruff rules do not check it; keep to the length of the surrounding code
 - Docstrings for public functions and classes
 - No wildcard imports
-- No test calls a model: where a model would act, the test sends the engine what a model would send; tests
-  work in pytest's temporary folder and write nothing into the repository
+- No test calls a model. Use synthetic inputs and pytest's temporary directory for run data.
+  Tool caches and coverage files can still appear in the checkout; keep them out of release inputs.
+
+Use LF for project text, with one final newline in nonempty files. The metadata tests check the
+raw bytes, including the bundled engine. Fix engine line endings in its canonical source, then
+import it with the upgrade tool. Git must not rewrite the bytes covered by the manifest.
 
 Maintainers validate the same boundaries as the `test` job of `.github/workflows/ci.yml` (Ubuntu and Windows,
 Python 3.11 to 3.15):
@@ -137,24 +141,26 @@ Coverage of SoulRun's own code (configured in `pyproject.toml`: `src/soulrun`, t
 `tools/`: the configuration includes `src/soulrun` only, and several tool tests run a tool from a temporary copy of
 the repository in another process.
 
-Package changes also require (the `package` job of the same workflow runs these checks on Ubuntu and Windows,
-Python 3.12):
+For package changes, use Python 3.12 and a new output directory. This Bash example is for Ubuntu.
+Stop on any error. For Windows use the [PowerShell instructions](INSTALL.md#七构建与产物验证).
 
 ```bash
 python -m pip install -e ".[release]"
-python -m build
-python tools/check_dist.py
-python -m twine check --strict dist/*
+python -m build --outdir release-dist
+python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+python -m twine check --strict release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
 check=$(mktemp -d) || exit 1
 python -m venv "$check"
-"$check/bin/python" -m pip install "dist/soulrun-1.0.2-py3-none-any.whl[dev]"
+"$check/bin/python" -m pip install "release-dist/soulrun-1.0.3-py3-none-any.whl[dev]"
 "$check/bin/python" -m soulrun --version
 "$check/bin/python" -m soulrun --verify-engine
 SOULRUN_TEST_INSTALLED=1 "$check/bin/python" -m pytest -rs
 ```
 
-This Bash example assumes an empty `dist/` before building. For PowerShell see [INSTALL.md](INSTALL.md),
-section 7, using `dist/` instead of `release-dist/`. Stop on any error. Match the wheel name to the build.
+CI runs `python -m twine check --strict dist/*` in a clean checkout. Locally check the two files by
+name, not a mix of old and new builds. In the Windows package job, the installed suite is followed
+by a separate Map check using the virtual environment's own Python launcher. Verify
+`sys.prefix != sys.base_prefix` first. Calling the base interpreter alone misses that launch path.
 
 `tools/check_dist.py` fails when the wheel carries anything other than SoulRun's own files and exactly the
 engine files the manifest installs (each with its recorded SHA-256), when a runtime dependency appears, when a
@@ -171,7 +177,7 @@ for additional nonsecret identifiers without adding them to source, pass them at
 time:
 
 ```bash
-SOULRUN_PRIVACY_WORDS="<word>,<word>" python tools/check_dist.py
+SOULRUN_PRIVACY_WORDS="<word>,<word>" python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
 ```
 
 Shell history and process environments can retain values; never use a real token in this example. Ignore
@@ -201,8 +207,8 @@ passing checks do not authorize publication or deployment.
   `python tools/check_docs.py --set-version X.Y.Z` sets SoulRun's version in the
   package and in the documents' version lines (the footers, the stage lines above,
   the opening lines of GUIDE and INSTALL) in one step; `tools/upgrade_engine.py`
-  writes the engine's version in DEPENDENCIES (both languages) and GUIDE's opening
-  line. Any other mention of a version in the documents is changed by hand. `tools/check_docs.py`
+  updates the engine-version lines in both dependency and contribution guides and at the top of GUIDE.
+  Review all other version references by hand, including artifact names and links. `tools/check_docs.py`
   checks both kinds of line, and
   `tests/test_docs.py` compares the footers and the policy documents' sections
   with SoulBot's.
@@ -245,4 +251,4 @@ Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. www.soulrun.dev

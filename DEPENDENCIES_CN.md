@@ -7,7 +7,7 @@
 
 英文版见 [DEPENDENCIES.md](DEPENDENCIES.md)。
 
-1.0.2 版本更新保留既有依赖约束，只在 `dev` 中新增 `pytest-xdist`。当前构建的适用范围见[本地验收范围](README_CN.md#soulrun-102-本地验收范围)。
+SDK 1.0.3 保留 1.0.2 的依赖约束，`pytest-xdist` 仍只用于开发。当前构建的适用范围见[本地验收范围](README_CN.md#soulrun-103-本地验收范围)。
 下方带日期的结果对应当时的输入。
 
 ## 1. 版本政策
@@ -29,11 +29,11 @@
 
 | 范围 | 支持区间 | 本机实际核验过的版本 |
 |---|---|---|
-| SoulRun 的 Python | `requires-python = ">=3.11"` 声明最低版本，不是上界 | 1.0.2：Windows 和 Ubuntu 跑 3.11–3.15 源码套件、3.12 wheel 安装态。Python 3.16.0a2 只做了单独的本地兼容性补测，不属于正式 CI 矩阵，也不证明完整开发工具链可用。 |
-| CI 矩阵 | 测试：Ubuntu 和 Windows × 3.11、3.12、3.13、3.14、3.15；构建安装包并对装好的 wheel 跑测试：Ubuntu 和 Windows × 3.12 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml)配置12项；准确 1.0.2 发布提交需要自己的远端结果，本地检查和旧1.0.0 CI不能代替 |
+| SoulRun 的 Python | `requires-python = ">=3.11"` 声明最低版本，不是上界 | SDK 1.0.3，2026-12-12：Windows 和 Ubuntu（WSL）跑 3.11–3.15 源码全量和 3.12 wheel 安装态。Python 3.16.0a2 只做定向补测，不纳入 CI，也不证明完整工具链可用。 |
+| CI 矩阵 | 源码：Ubuntu 和 Windows × 3.11–3.15。打包：两端 × 3.12。 | [共 12 项任务](.github/workflows/ci.yml)。Windows 虚拟环境 Map 回归是打包任务中的步骤。准确发布提交的结果须另行核对。 |
 | 模型的命令行找到的 `python`（入口路径形式下的每个引擎工具；不管哪种形式，子代理的引擎工具和程序自己写成 `python ...` 的工具） | 兼容的 Python；满足 SoulRun 声明的最低版本及业务程序额外要求 | 由 `soulrun --doctor` 报出；找不到时，不管哪种形式都报 `FAIL`；找到解释器不等于业务程序已合格 |
 
-以下保留为**11月11日历史**，不是最新1.0.1实测。对摘要`9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`，
+以下保留为 **2026-11-11 历史记录**，不是 SDK 1.0.3 的实测结果。对摘要 `9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`，
 Ubuntu SDK3.11.18/3.12.3/3.13.18/3.14.10/3.15.2分别独立实跑，每组911通过/4跳过/总915；
 Windows3.12.9为912通过/3跳过/总915。Windows3.11–3.15 SDK和冷安装按准确不变正文继承。
 这些Python3.15本地结果不是远端CI证据或支持政策变更，macOS仍未测。
@@ -60,8 +60,8 @@ Windows3.12.9为912通过/3跳过/总915。Windows3.11–3.15 SDK和冷安装按
 | `release` | build | `>=1.5.0,<2` | 1.5.0（上一冻结制品的构建环境） |
 | `release` | twine | `>=7.0.0,<8` | 7.0.0（隔离严格核验环境） |
 
-- **tzdata** 在系统没有时区数据时（Windows）给 `zoneinfo` 提供数据，让开发环境像运行时一样读得到具名时区。没有一项测试需要它：
-  没有它时引擎退回本机时区，`soulrun --doctor` 会提醒。
+- **tzdata** 在 Python 找不到 IANA 时区数据库时提供数据，尤其适用于 Windows。它不是运行 SoulRun 的必需依赖。
+  指定时区读不到时，引擎退回本机时区；`soulrun --doctor` 会提醒缺少数据。
 - **twine 7.0.0** 严格检查了上一冻结 wheel 和源码包，不是后来文档修订的新制品。
 - 构建后端是 `hatchling>=1.31.0,<2`；已记录构建环境用的是 1.32.4。
 - 上表来自不同环境，不是一份实测锁。2026-10-14 的干净 Python 3.11.17 环境曾解析到 coverage 7.16.2、pytest 9.1.1、
@@ -117,7 +117,8 @@ Dependabot 每周检查 Python 额外依赖和 GitHub Actions。更新仍须跑�
 
 ## 7. 必须执行的核验
 
-和 CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）的步骤相同：
+复现 [CI 检查](.github/workflows/ci.yml)时，将源码和打包环境分开。下列打包命令假定使用干净的 CI 检出目录。
+本地构建请改用[安装指南第七节](INSTALL.md#七构建与产物验证)中明确指定的文件。
 
 ```bash
 # Python —— CI 的测试任务（Ubuntu 和 Windows，Python 3.11 到 3.15）
@@ -138,9 +139,10 @@ python tools/check_dist.py                # 检查 dist/ 里每个 soulrun-* 文
 python -m twine check --strict dist/*
 ```
 
-然后在**新环境**中用 `SOULRUN_TEST_INSTALLED=1` 验证 wheel。见 [Bash 命令](CONTRIBUTING_CN.md)或
-[安装指南](INSTALL.md)第七节的 PowerShell 示例。上面的构建命令生成的 wheel 在 `dist/`。
-Windows 两套测试都加 `-n 3 --dist=load --maxschedchunk=4`，Ubuntu 串行运行。
+在**新环境**中用 `SOULRUN_TEST_INSTALLED=1` 验证 wheel。[Bash](CONTRIBUTING_CN.md) 和
+[PowerShell](INSTALL.md#七构建与产物验证) 示例使用 `release-dist/`，仅在本次确实构建到 `dist/` 时替换路径。
+Windows 两套全量都加 `-n 3 --dist=load --maxschedchunk=4`，Ubuntu 串行执行。
+额外的 Windows Map 检查由独立虚拟环境的启动器串行运行。
 
 正式发布时构建到一个新的空目录，按名字检查那两个文件（`twine check --strict`），记下它们的
 大小和 SHA-256，只上传这两个文件，不用通配符：见 [INSTALL.md](INSTALL.md) 第七至九节。上传到 TestPyPI 和 PyPI 由维护者亲手做。

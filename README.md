@@ -10,7 +10,7 @@
 
 [Quick Start](#quick-start) · [Python API](#usage) · [CLI](#command-line) · [Hosts](#for-hosts) ·
 [Resume a Run](#continuing-a-run) · [Privacy](#privacy-and-local-files) · [Known Limits](#known-limits) ·
-[Current Verification](#soulrun-102-local-qualification) · [Documentation Map](docs/README.md)
+[Current Verification](#soulrun-103-local-qualification) · [Documentation Map](docs/README.md)
 
 ## What is SoulRun?
 
@@ -62,7 +62,7 @@ return the actual answer. SoulRun enforces the following rules:
 | **Never invent the user's words** | With no words and one program named, the program is run with an empty message; a program that needs words asks the human through the engine's HSAW doubt gate. SoulRun never writes a request on the human's behalf. |
 | **Never choose for the human** | A designated program is used as designated and never silently replaced; which candidate fits the words is judged by the engine, and an unclear case goes to the human. |
 | **Never answer for the human** | A gate or a doubt is shown to the human as written; the human's reply comes back as an ordinary message. Nothing in SoulRun answers a question, and while a run waits at a gate for the human's answer, a turn marked as not the human's (`human_turn=False`) is refused (`HUMAN_REPLY_REQUIRED`). |
-| **No silent fallback** | A value that is set but unusable is an error with a stable code, never quietly replaced by a default. |
+| **No silent directory fallback** | An unusable explicit cache location fails instead of silently selecting another. Engine settings have their own defaults; review `--doctor` warnings. |
 | **Keep run data local** | SoulRun itself opens no network connection. The host and program tools can send data. Protect the run folder and check the original message file after use. See [Privacy](#privacy-and-local-files). |
 | **Record decisions** | Run metadata identifies the folders selected and how they were chosen. `soulrun --doctor` reports local prerequisites and warnings. |
 
@@ -80,7 +80,7 @@ until the human answers, and a human Stop ends the turn.
 | Python 3.11+ | This is a minimum, not a guarantee for every newer interpreter. See [tested versions](#verified-test-baseline). |
 | A `python` command in the model's environment | The default slim form uses SoulRun's interpreter for main engine commands. Entry-path mode, sub-agents and programs can invoke `python` by name. `soulrun --doctor` reports both interpreters and fails if `python` is missing. |
 | A model-connected host for model turns | The host sends the instructions and the user's message to a model, exposes the required tools and displays replies. Local help and integrity checks need no model. |
-| Time-zone data on Windows | `python -m pip install tzdata` for a python.org Python (see [Known Limits](#known-limits)) |
+| Named time zones on Windows | If `--doctor` reports missing data, install `tzdata` in the affected interpreter (see [Known Limits](#known-limits)) |
 
 ### Install
 
@@ -90,18 +90,23 @@ For a published release, install from PyPI:
 python -m pip install soulrun
 ```
 
-This installs a compatible published release, not necessarily the SDK version documented here (`1.0.2`, engine
+This installs a compatible published release, not necessarily the SDK version documented here (`1.0.3`, engine
 `1.0.3`). To pin a verified release, replace the placeholder in `python -m pip install "soulrun==<version>"`.
 For a release from GitHub, use its verified tag or full commit, not the moving `main` branch (development source).
 For a local candidate, use its SHA-verified wheel or approved checkout, not the package index.
-See [installation options](INSTALL.md#十一安装方式速查) and [local qualification](#soulrun-102-local-qualification).
+See [installation options](INSTALL.md#十一安装方式速查) and [local qualification](#soulrun-103-local-qualification).
 
-Then check it:
+Use the interpreter your host will run. An existing installation can already satisfy pip, so use a
+fresh environment when comparing builds.
 
 ```bash
-python -m soulrun --version        # SDK version and bundled engine version
-python -m soulrun --verify-engine  # verify engine bytes with the same interpreter used to install
+python -m soulrun --version        # SDK and bundled engine versions
+python -m soulrun --verify-engine  # installed engine vs. its local manifest
+python -m soulrun --engine-info    # inspect locally; output includes the installation path
 ```
+
+SDKs 1.0.2 and 1.0.3 both report engine 1.0.3. Compare `installed_digest_now` with the trusted
+engine digest for the build you selected. This is not the SHA-256 of the wheel or source archive.
 
 To work on SoulRun itself and run its tests, install a checkout of this repository in editable mode:
 `python -m pip install -e ".[dev]"`; building and publishing are in [INSTALL.md](INSTALL.md).
@@ -117,8 +122,9 @@ python -m soulrun --doctor
 python -m soulrun --user-message-file msg.txt --keep-message-file --host-tool agent=false
 ```
 
-The second command prepares a local turn and prints instructions. It does not contact a model or run the
-whole program. `--keep-message-file` leaves the original in place; the run can still contain the message.
+Continue only if the checks pass and you have reviewed any warnings. The second command prepares
+one local turn. It may print a question for the human instead of instructions. It does not contact
+a model or run the whole program. `--keep-message-file` keeps the original; the run can also contain it.
 
 **Python alternative:** pass the user's text as `message`. The host supplies the display, storage and
 model functions. Use one stable `session_id` per conversation.
@@ -186,7 +192,7 @@ SoulRun prepares the turn
 | What | Where |
 |---|---|
 | the engine (program) | inside the installed `soulrun` package, read-only |
-| the runs | `soulrun_cache_dir` — by default `.soulrun_cache` in the agent folder (the current folder unless one is named), or the folder you name. It holds run data only. A folder that holds an engine program (such as a SoulBot agent's own engine folder) is refused, so two engines never share one set of runs; so is one that already holds other files. Deleting it deletes the runs, unfinished ones included |
+| the runs | `soulrun_cache_dir`, normally `.soulrun_cache` inside the agent folder. Use a dedicated directory. The first-use check rejects unrelated files; an engine program is never allowed there. Deleting it deletes unfinished runs too. |
 | your programs | `aiap_dir`, `aisp_dir` (by default `aiap/` and `aisp/` in the agent folder) |
 
 ### Windows run-folder permissions
@@ -325,16 +331,16 @@ All are optional.
 | `aiap_dir`, `aisp_dir` | `aiap` and `aisp` under `agent_dir` | folders holding many programs |
 | `aiap`, `aisp` | none designated | one designated program: a folder path, its entry file, or a name looked up in the folder above |
 | `agent_dir` | `SOULRUN_AGENT_DIR`, else the current folder | the agent folder: the folder that holds your programs in its `aiap/` and `aisp/` (SoulBot's word: each of its agents has one) |
-| `soulrun_cache_dir` | `SOULRUN_CACHE_DIR`, else `<agent_dir>/.soulrun_cache`, outside managed mode | the folder the runs are kept in. It must be new, empty or already SoulRun's. Not to be confused with `cache_dir`, one run inside it. A relative path is read from the current folder, not the agent folder. See [managed cache roots](#soulrun-102-local-qualification). |
+| `soulrun_cache_dir` | `SOULRUN_CACHE_DIR`, else `<agent_dir>/.soulrun_cache`, outside managed mode | the folder the runs are kept in. It must be new, empty or already SoulRun's. Not to be confused with `cache_dir`, one run inside it. A relative path is read from the current folder, not the agent folder. See [managed cache roots](#soulrun-103-local-qualification). |
 | `user_id`, `channel`, `model`, `host_fences`, `host_tools`, `human_turn`, `host_turn_id`, `origin_type` | the engine's defaults | what a host knows about the turn. `host_tools` not given means the host *can* start sub-agents: a host that cannot says `{"agent": False}` |
 | `slim_program` | on | the slim form, see [Program Forms](#program-forms); `False` (`SOULRUN_SLIM_PROGRAM=false`, `--no-slim-program`) gives the entry-path form, SoulBot's text |
 | `inline_program` | off | experimental second-stage form, see [Program Forms](#program-forms); it turns the slim form off, and cannot be combined with `slim_program=True`. Both switches take `True`, `False` or nothing; their environment variables 1/true/yes/on or 0/false/no/off (an empty one counts as not set) - anything else is `SWITCH_INVALID` |
 | `cmd` | — | run one engine command instead; cannot be combined with `user_message`. The command's own options go as keyword arguments (`node=`, `payload=`, ...), with `args=[...]`, `stdin=` and `timeout=`; SoulRun's own arguments are refused with it (`ARGUMENT_NOT_FOR_CMD`) |
 
-A value that is set but unusable is an error; SoulRun never falls back to a default silently. Every error is a
-`soulrun.SoulRunError` with a stable `code`, the `field` concerned and what was `expected`: `UsageError` when the
-call is wrong, `EngineUnavailable` when the bundled engine cannot be loaded; an error the engine raises keeps the
-engine's own code. [GUIDE.md](GUIDE.md) lists the codes.
+SoulRun rejects an unusable explicit directory rather than silently picking a different one.
+A `soulrun.SoulRunError` has a stable `code` and, when known, the offending `field` and what was
+`expected`. A `UsageError` indicates a problem with the call; `EngineUnavailable` means the engine
+could not be loaded. Engine errors retain their own codes. See [GUIDE.md](GUIDE.md) for common cases.
 
 ### Which Program Runs
 
@@ -387,24 +393,23 @@ soulrun --user-message-file msg.txt --no-slim-program   # the entry-path form (S
 soulrun --version                                    # SoulRun's version and the bundled engine's
 soulrun --engine-info                                # which engine is bundled, as JSON
 soulrun --verify-engine                              # every bundled engine file against its recorded SHA-256
-soulrun --doctor                                     # is everything in place for a run? leaves nothing behind
+soulrun --doctor                                     # check this agent folder without starting a run
 ```
 
-`soulrun --doctor` (add `--agent-dir`, `--soulrun-cache-dir`, `--aiap-dir`, `--aisp-dir`, `--aiap`, `--aisp` and the
-program-form switches `--slim-program`, `--no-slim-program`, `--inline-program` as a run would get them, and
-`--json`) prints one line per check — `OK`, `WARN` or `FAIL`: the versions, the engine files against the
-manifest, whether the slim program was built from this engine, the engine's interface as SoulRun calls it, the
-`python` a model's shell will find, time-zone data, the program form a run with those switches gets, the engine's
-own environment settings (`CACHE_NUM` decides how many runs are kept), the agent folder and its programs (programs in the
-wrong folder, and registry scripts the engine would run, too), the run folder (written to with one file that is
-removed at once — on Windows the usual check only looks at the read-only attribute), a run folder without
-`.gitignore` or, on Linux and macOS, one other users can open, runs that never finished, and on Windows a run folder
-deep enough for the engine's files to reach the 260-character limit. It runs no program. It exits `1` when a check
-fails; warnings do not fail.
+Run `soulrun --doctor` with the same paths (`--agent-dir`, `--soulrun-cache-dir`, `--aiap-dir`, `--aisp-dir`),
+program selections (`--aiap`, `--aisp`) and program form (`--slim-program`, `--no-slim-program`,
+`--inline-program`) as the intended run. The default report has one line per check. `--json` returns
+one object with `ok` and `checks`. A `FAIL` sets exit status `1`; warnings alone do not.
 
-When the run folder does not exist, the reported `OK` qualifies the existing-parent write probe only; it does
-not verify permissions after creating a new folder. The diagnostic does not create a directory to test that
-policy or evaluate its privacy for other users.
+- **Engine and environment:** versions, manifest, slim program, host interface, model-side Python,
+  time zones and engine settings (including `CACHE_NUM`).
+- **Agent:** programs, misplaced packages and registry scripts. The doctor does not run those scripts.
+- **Run storage:** write access, missing `.gitignore`, Unix permissions, unfinished runs and the
+  Windows path-length limit.
+
+The write check creates a temporary file and attempts to remove it. If the run folder is missing,
+it tests only the nearest existing parent. It does not create the missing folder or prove that it
+will be writable or private. Keep the report local: it can include paths and program names.
 
 The user's words are read from a file or from standard input, never from the command line itself. A
 byte-order mark at the very start (Notepad and PowerShell often write one) is dropped, here and in the Python
@@ -412,8 +417,12 @@ call alike: it is not part of the words, and the engine does not recognise "继�
 its byte-order mark (what Windows PowerShell 5.1 writes with `>`) is read too; anything else that is not UTF-8 is
 refused (`MESSAGE_NOT_UTF8`), never guessed. Once the turn has a run, SoulRun tries to move the file into
 `<run>/_soulrun/message.<n>.txt`; check the original path if the move fails. The file can remain there or
-be restored there. `--keep-message-file` leaves it in place, and a question before any run leaves it for the
-call that answers. A message file that is the only file in a new run folder does not keep the folder from being used.
+be restored there. Without a run the CLI leaves the file in place or tries to put it back.
+
+Keep input files outside a new cache root. By default, if only the message file blocks first use,
+the CLI temporarily moves it aside before retrying. `--keep-message-file` disables that move:
+the same layout can then fail with `SOULRUN_CACHE_DIR_NOT_EMPTY`. Use a private temporary directory;
+after an interruption, check it as well as the source and the run.
 
 A turn printed on the command line has no host program between SoulRun and the model to show the human the
 blocks the engine names by reference lines (plans, nodes' blocks with their messages, gates, the final answer,
@@ -434,15 +443,17 @@ missing or unknown command name, a user message given with `--cmd`) is wrong usa
 
 ## For Hosts
 
-`soulrun.host` gives a host the engine functions it calls around a model turn — without knowing where the
-engine lives:
+This is a **reference, not a sequence of calls**. For a model reply, follow [First Call](#first-call):
+expand references, confirm display, then call `host.after_turn` once with the actual storage status.
+It already calls `host.observe` and `host.finalize`. Calling those two separately does not record menu delivery.
 
 ```python
 from soulrun import host
 
-# every turn
+# Model replies; not local help or a pre-run question
 host.expand_refs(reply, cache_dir=ctx.cache_dir)      # the reply as the human reads it: blocks, not references
-host.after_turn(ctx.cache_dir, reply)                 # after every turn: a shown question's delivery, what was said
+host.after_turn(ctx.cache_dir, reply)                 # after display and storage
+# Separate steps for hosts that manage delivery themselves
 host.observe(cache_dir, reply)                        # after_turn's second step alone: what the model said
 host.finalize(cache_dir)                              # after_turn's last step alone: the reply was stored
 # a Stop, a restart, a broken connection
@@ -545,6 +556,12 @@ checkpoints' handovers are counted separately; repeated failures at the same pro
 replacement limit. Reports alone grant no replacement or continuation authority. Qualification of a protected
 host event and state-writing boundary is a separate review, not enabled by an option in this build.
 
+**Opt-in SDK capabilities.** A trusted host can explicitly bind `host.bind_bounded_map` for supported
+local graphs. This is not a general parallel runner or a CLI setting. On Windows CPython in a virtual
+environment, SoulRun launches the worker directly while retaining the environment. A mismatched
+worker receipt still fails verification; do not retry an unknown outcome as a fresh operation.
+See the [host contracts](GUIDE.md#116-显式绑定原生等待和受信本机-map) for the supported forms.
+
 ---
 
 ## The Engine
@@ -565,15 +582,15 @@ with a named program can be made (without a model) and, when SoulBot's agent tem
 the wording, the fixed wording;
 when one of these fails, nothing is changed. It then keeps the engine it replaces under `.engine_backups/`, copies
 the new one in whole, writes its manifest and rebuilds the slim program. New contents under the version already
-bundled need `--same-version`. `--restore` checks the kept archive and that SoulRun can use it before putting it
-back; an older engine the current SoulRun cannot call is restored together with the SoulRun it came with.
+bundled need `--same-version`. `--restore` checks the saved archive and refuses an engine the current SDK
+cannot call. In that case restore the original SDK environment separately; the tool does not install it.
 `--legacy-clean` selects the older cleaner, which rewrites texts and writes the version into the engine, for older
 development trees of the engine; it refuses SoulRun's own engine and is not used for it. SoulRun's own version is not touched, and no command here publishes a package.
 
 - `src/soulrun/engine_manifest.json` records the engine version and the SHA-256 of every file;
   `soulrun --verify-engine` checks an installed copy against it.
-- SoulRun's version number promises SoulRun's own surface ([GOVERNANCE.md](GOVERNANCE.md#versioning)). What the
-  engine makes changes with the engine version and is outside that promise: `ctx.data`, the modules
+- SoulRun's version number promises SoulRun's own surface ([GOVERNANCE.md](GOVERNANCE.md#versioning)). Engine-specific
+  details can change between builds and are outside that promise: `ctx.data`, the modules
   `host.engine()` reaches, what the engine puts inside the dicts the host doors return, the engine's own error
   codes, and the files inside a run. The second-stage form is outside it too, and so is the wording of the slim
   form's own texts, which follows the engine as the two are improved together. A new engine is always recorded
@@ -734,12 +751,26 @@ No test calls a model. Where a model would act, the test sends the engine what a
 
 ### Verified Test Baseline
 
-#### SoulRun 1.0.2 Local Qualification
+#### SoulRun 1.0.3 Local Qualification
 
-This documentation describes SDK `1.0.2` and canonical engine `1.0.3`. The evidence below is local; it
-does not establish hosted CI, package-index publication or production qualification.
+SDK `1.0.3` and canonical engine `1.0.3` are paired in this build. The [Windows venv Map fix](CHANGELOG.md#103---released-2026-12-12)
+changes the engine digest even though the engine version did not change. Keep unfinished runs on the original build.
 
-Current installed engine resources: 123. Digest: `08b15a45306f619573f40d67a1959b47f017d2bf104ebd2941f733e187519e92`.
+Current installed engine resources: 123. Digest: `d340f8d0e81941e5315430e29a549c341919dd5f1f11be2e37d8700341b5b84f`.
+
+**Local checks, 2026-12-12.** Two snapshots used this engine. Counts are per run, not totals.
+The second snapshot rebuilt the packages after a README edit. Neither covers later documentation edits.
+
+| Snapshot and scope | Windows | Ubuntu under WSL |
+| --- | --- | --- |
+| First: source on Python 3.11–3.15 and installed wheel on 3.12 | 1980 passed / 5 skipped | 1943 passed / 42 skipped |
+| Rebuilt wheel: Python 3.12 | Base interpreter and venv launcher: each 1980 passed / 5 skipped | 1943 passed / 42 skipped |
+| Rebuilt wheel: Python 3.16.0a2, targeted only | 42 passed | 42 passed |
+
+No failures in these groups. Skips reflect platform, host checkout and installation requirements.
+The first snapshot also passed all 39 Map cases in Windows virtual environments on Python 3.11,
+3.13, 3.14, 3.15 and 3.16.0a2. The alpha is outside the CI matrix. This does not establish hosted
+CI for a later commit, package-index publication or production qualification.
 
 Earlier 106- and 124-resource qualifications do not qualify this build. SoulRun recognizes and refuses the E3 exclusive-create request but does not carry its executable binding or provider. Keep private E3 runs with their original build. This build includes native bound subgraph completion and trusted,
 explicit module inputs. A host can serve the selected inputs for one native occurrence. Provider sessions,
@@ -749,6 +780,10 @@ Use `soulrun --version` to check both versions and `soulrun --verify-engine` to 
 bytes. A matching version number alone does not identify a build. See the [1.0.2 changes](CHANGELOG.md#102---released-2026-12-12)
 for the upgrade boundary. Each row below describes a separate snapshot. Do not add the counts or
 attribute them to a later checkout, wheel or deployment.
+
+<a id="soulrun-102-local-qualification"></a>
+
+**Earlier snapshots (through SDK 1.0.2)**
 
 | Evidence | Scope |
 | --- | --- |
@@ -847,7 +882,7 @@ receipts. See [Verification Scope](docs/verification-1.0.0.md) for dated artifac
 remaining observations and the distinction between local checks and hosted CI.
 
 At the time of this historical snapshot the [CI matrix](.github/workflows/ci.yml) had added Python 3.15
-for Windows and Ubuntu, but those jobs had not yet run. See [current scope](#soulrun-102-local-qualification).
+for Windows and Ubuntu, but those jobs had not yet run. See [current scope](#soulrun-103-local-qualification).
 Historical build tables are retained in the [verification archive](docs/verification-1.0.0.md#readme-history-archive).
 
 </details>
@@ -862,12 +897,12 @@ These are for people working on SoulRun itself; everyone else installs from PyPI
 ```bash
 python -m pip install -e ".[dev]"           # editable checkout with test tools
 python -m pip install -e ".[dev,release]"   # also install build and release tools
-python -m build                             # build the wheel and source archive
+python -m build --outdir release-dist       # use a new, empty directory for each build
 ```
 
-Test the resulting wheel in a separate clean environment, not in the editable checkout's environment.
-
-See [INSTALL.md](INSTALL.md) for the detailed installation, packaging and publishing guide.
+Check the wheel and source archive by name and record their sizes and SHA-256 hashes separately.
+Test the wheel in a clean environment, not in the editable installation. See the
+[packaging checklist](INSTALL.md#七构建与产物验证).
 
 ---
 
@@ -969,14 +1004,13 @@ See [INSTALL.md](INSTALL.md) for the detailed installation, packaging and publis
   built, or the conversation went wrong in the slim form - carries SoulBot's opening instruction, so the model
   reads `main.aisop.json` itself and runs the engine's tools with its shell's `python`. Turns with a note about
   an interruption do not fall back.
-- **Tested platforms.** See [current local qualification](#soulrun-102-local-qualification) for Windows and Ubuntu.
+- **Tested platforms.** See [current local qualification](#soulrun-103-local-qualification) for Windows and Ubuntu.
   Local tests and documentation updates do not establish hosted CI or qualification for every host; macOS was not tested.
 - **Time zones on Windows.** When the model's provider names a zone for its usage-limit reset ("resets 2pm
   (America/New_York)"), the engine reads it with `zoneinfo`; when it cannot read that zone (no time-zone data, or a
   zone name it does not know) it uses local time and records that in the run (`SUPPLY_RESET_ZONE_UNREADABLE`, shown
-  in the run's report). Windows has no time-zone data of its own: a Python from python.org needs
-  `python -m pip install tzdata`. SoulRun itself keeps no run-time dependency; `soulrun --doctor` warns when the data
-  is missing.
+  in the run's report). If `soulrun --doctor` reports missing IANA time-zone data, run
+  `python -m pip install tzdata` with the affected interpreter. This is not a required SoulRun dependency.
 - **Path length on Windows.** A run nests its files about 130 to 150 characters deep inside `soulrun_cache_dir`:
   the deepest is a node's block, named with the node's name and a 64-character digest: a program's node (146 in an
   AIAP Creator run, 148 once run numbers have three digits) or, when the programs' node names are short, the engine's
@@ -1049,7 +1083,7 @@ This software is **experimental** and provided for **research and educational pu
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. [www.soulrun.dev](https://www.soulrun.dev/)
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. [www.soulrun.dev](https://www.soulrun.dev/)
 
 <a id="alignment-philosophy"></a>
 

@@ -409,8 +409,7 @@ def footer_findings(root: Path = ROOT) -> list[Finding]:
 
 
 def _as_is(path: Path) -> str:
-    """A file's text with its own line endings. A Windows checkout (core.autocrlf) has CRLF where the repository has
-    LF; a version written into a file changes that version and nothing else, so restoring it gives back every byte."""
+    """Keep existing line endings, even in older CRLF checkouts, so a version rollback restores every byte."""
     return path.read_bytes().decode("utf-8")
 
 

@@ -19,24 +19,27 @@ finding the agent's own programs. SoulRun separates the three and puts one call 
 
 1. **The engine is never edited by hand.** It is developed in its own tree and is still moving. One command
    brings a newer one in through its source-form path (see below), and a manifest checks every file.
-2. **No dependencies.** The engine uses the standard library only, so that its tools run under whatever
-   Python a model's shell happens to find. SoulRun keeps that property.
+2. **No third-party runtime dependencies.** The SDK and engine use the standard library. Both the
+   host interpreter and the model's shell still need compatible Python versions (3.11 or later).
+   A business program may have additional requirements.
 3. **What SoulBot already says, SoulRun says the same way.** The entry-path form is the text SoulBot's agent
    template built before it handed its turns to SoulRun, but for one rule: a turn that runs nothing never gets the
    entry block (the template gave one to a confirmation after an interruption and to a cancel). Its wording - the
    interruption notes, the entry block, the assertions and the opening instruction - was lifted from the template
    by a tool (`tools/port_agent_text.py`) rather than retyped; the context block, which is logic rather than
    wording, is re-implemented line for line, and the same tool refuses to run when the template's code for it
-   differs. Now that the template calls SoulRun, SoulRun's copy is where that text lives. The slim form's own texts (its entry block, assertion and opening
-   instruction, the lines it adds after engine replies, the screen block on a command line) are SoulRun's, because
-   SoulBot has no slim form. Canonical engine text is copied unchanged; only an explicitly selected legacy
-   conversion rewrites text.
+   differs. Now that the template calls SoulRun, SoulRun's copy is where that text lives. SoulRun
+   supplies the slim form's entry block, assertion, opening instruction, additions after engine replies
+   and command-line screen block. Canonical engine text is copied unchanged; only an explicitly selected
+   legacy conversion rewrites text.
 4. **SoulRun never talks to a model.** A host does. This is what keeps constraint 2 true and lets any
    host — SoulBot, a small script, a command-line session — use the same engine.
 
 ## SoulRun's own engine
 
-A package carries only runtime files, not test suites, release notes, caches, credentials or run data.
+The bundled engine directory contains only runtime resources. The source distribution also contains
+the SDK test suite, examples, documentation and project tooling. Neither archive should contain run
+data, local caches or credentials.
 `tools/upgrade_engine.py` stages a canonical source byte for byte and verifies its identity, version, license
 and contracts. It never scrubs instruction strings, restamps versions or reseals that source to make it pass.
 Only an explicit `--legacy-clean` converts an older development tree; the original history checker and its
@@ -55,6 +58,11 @@ they are not an independent signature or an OS sandbox.
 
 Version labels alone do not establish compatibility. The canonical runtime retains its inherited feature
 mapping, and the wrapper binds unfinished runs to the complete engine digest, even at the same version.
+For example, SDKs 1.0.2 and 1.0.3 both report engine 1.0.3, but their engine digests differ.
+The Windows CPython venv fix affects bounded Map workers: the launcher could report a different
+PID from the interpreter that wrote the receipt. The engine now starts that interpreter directly
+when necessary and preserves the venv. PID, claim, build and exit checks still apply. A failed
+verification is not permission to launch another worker.
 Creator version detection and target migration are independent business-program work; no Creator adapter
 is added to the general engine. The README retains these qualification and applicability limits.
 
@@ -67,7 +75,7 @@ The public executor contains no provider- or business-program-specific identity 
 truthful human-turn and capability assertions; these parameters are not an authentication mechanism.
 
 No-runtime-dependency means standard-library-only on a compatible interpreter, not compatibility with every
-Python ever shipped. See [current local scope](../../README.md#soulrun-102-local-qualification) and
+Python ever shipped. See [current local scope](../../README.md#soulrun-103-local-qualification) and
 [historical verification](../verification-1.0.0.md);
 configured CI and a matching version number do not qualify a different source or artifact.
 
@@ -282,9 +290,11 @@ Python call, `--json`) are left as they are. How much reaches the screen is then
 Claude Code sessions on an earlier build, every gate, final answer and evidence did; the first few steps' blocks did
 not.
 
-Once a turn has a run, the CLI attempts to move the input file into its `_soulrun/` folder. An unsuccessful
-move can leave the file at its original path; check it. `--keep-message-file` or the absence of a run leaves
-the file in place. Ignore rules do not remove tracked content, restrict access or securely erase copies.
+The CLI tries to move a message file to the run's `_soulrun/` folder. If the file itself blocks
+first use of a new cache root, the CLI temporarily sets it aside and tries to restore it if no run
+is created or the final move fails. An interruption can leave input in temporary storage.
+`--keep-message-file` skips both moves, not the nonempty-directory check. Use a private input
+location outside the run root. Ignore rules are not access controls or secure erasure.
 
 The second-stage form hands the main program back with the user's words already in place. It changes what the
 model reads, so it must be accepted with real runs first; it exists behind `inline_program`, off by default.
@@ -338,10 +348,11 @@ runs every engine tool with it in the entry-path form, a sub-agent's engine tool
 tools in every form, and it is not necessarily the interpreter running SoulRun; only the slim form's main
 conversation names that interpreter by its full path, so a missing `python` fails in every form), a data folder that
 cannot be written, an agent folder without programs, an engine copy that no longer matches its manifest. The
-doctor checks each and prints one line, and says which program form a run will get, taking the program-form
-switches given with it as that run would; a failure exits `1`, a warning does not. It leaves
-nothing behind: writability is tried with one file that is removed at once, because on Windows the usual
-check looks only at the read-only attribute. It also reports what quietly degrades a run - a run folder
+doctor reports each check and the selected program form. A failure exits `1`; warnings alone do not.
+It starts no run. On Windows, the usual access check looks only at the read-only attribute, so the
+doctor attempts to create and remove a temporary file instead. For a missing run folder, it probes
+only the nearest existing parent. Success says nothing about access to a newly created child or
+its privacy. The doctor also reports what quietly degrades a run: a run folder
 without `.gitignore`, runs that never finished, and time-zone data missing in this Python or the model's
 (the engine then reads a usage-limit reset time that names a zone as local time) - and, on Windows with long
 paths off, a run folder deep enough that the engine's files would reach 260 characters: a run nests them about

@@ -36,12 +36,10 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 
 ## Deployment Baseline
 
-- SoulRun opens no network connection and calls no model. What leaves the machine
-  is what the host sends: `ctx.text` and the user's words go to the host's model
-  provider under that provider's policy. Minimize submitted data and review the
-  provider's retention, approval, sandbox, and network settings.
-  A host-supplied search transport or an external program tool may itself send data. Verify its actual
-  destination, approved inputs and logging policy separately. A capability flag does not grant permission.
+- SoulRun itself opens no network connection and calls no model. A host may send the opening
+  instruction, `ctx.text` and the user's words to a provider. A host-supplied transport, registry
+  script or program tool may also send data. Check each destination, approved inputs, retention
+  and permissions independently. A capability flag does not grant permission.
 - Run data in `soulrun_cache_dir` holds the conversation: the user's messages, the
   model's reports, gate questions and answers. `.soulrun/entries/<N>.txt` keeps the
   full text of a turn printed by the command line. SoulRun does not encrypt any of
@@ -49,14 +47,14 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   locations, and use encrypted storage where the data classification requires it.
 - SoulRun attempts to write a `.gitignore` of `*` when it creates a run folder,
   or takes one for the first time that has none; verify it exists, since the write is best effort. After
-  that the owner's choice stands. The run folder, named by the caller or the
-  default, must be new, empty (a `.gitignore`, an engine's own runs and system files
-  aside) or one SoulRun already keeps runs in, and must not hold an engine program;
-  any other folder is refused, so run data never lands among other files. On Linux
-  and macOS a run folder SoulRun creates is readable by its owner only (700);
-  `soulrun --doctor` warns when other users can open it.
+  that the owner's choice stands. Use a dedicated run folder. On first use, unrelated files
+  are refused; existing run data, the ignore file and certain system files are allowed. Once
+  `.soulrun` is present, the first-use check no longer protects against mixing in unrelated data.
+  A folder holding an engine program is refused. On Linux and macOS SoulRun requests `0700`
+  when creating the run root. Check actual permissions; `soulrun --doctor` can warn about
+  access by other users.
 - Windows retains the same `0o700` creation policy. Python 3.11.10 / 3.12.4 and later minor series can apply a
-  protected DACL that a restricted token cannot use. This limitation remains in 1.0.2 (S1).
+  protected DACL that a restricted token cannot use. This limitation remains in 1.0.3 (S1).
   There is no automatic inheritance or ACL widening. A pre-created directory must already be permitted
   by the host and suitable for sensitive data; neither pre-creation nor `.gitignore` proves privacy. A parent
   write probe in `--doctor` does not test a nonexistent child's later access or any other user's permissions.
@@ -73,7 +71,10 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   or a failed deletion can leave the answer on disk. Check locally for residual files. The examples read the
   user's words from a file or standard input too. Once a command-line turn has its run, SoulRun tries to move
   the input file into `_soulrun/message.<n>.txt` under that run; check the original path if the move fails.
-  The file can remain there or be restored there. With `--keep-message-file` or no run, it stays in place.
+  If only the message file blocks first use of the run root, the CLI can temporarily move
+  it into `soulrun-message-*/`. Without a run it tries to put it back. Check private temporary
+  storage after interruption. `--keep-message-file` disables both moves; keep the file outside
+  the cache root. Neither option prevents the run from recording the message.
   Use standard input or a private file for sensitive text. On a command line SoulRun also prints,
   after engine replies, the text of the blocks meant for the human, for the model to show: the run's own public
   text, which a host program would show the human anyway.
@@ -114,7 +115,9 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   gives the digest it records. The manifest is installed with the engine, so this
   cannot prove that nobody changed files, list and digest together: against that,
   compare `soulrun --engine-info`'s `installed_digest_now` - worked out from the
-  files themselves - with the digest published with the release.
+  files themselves - with a digest obtained independently for the intended build. This is
+  different from checking the SHA-256 of the downloaded archive. `--engine-info` and `--doctor`
+  can include local paths; share only the fields needed for a report.
 - `tools/check_dist.py` fails a build whose engine folder is not exactly the files
   the manifest installs, that misses one of SoulRun's own required files, that
   carries a cache, run data, a kept engine, a repository folder or a `.env` file,
@@ -191,20 +194,19 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 
 ## 部署基线
 
-- SoulRun 不打开任何网络连接，也不调用模型。离开这台机器的，是宿主送出去的东西：`ctx.text` 和用户的话按宿主所用模型服务商的
-  政策送到服务商那里。应最小化提交的数据，并审查服务商的保留、审批、sandbox 与网络设置。
-  宿主绑定的搜索传输或外部程序工具本身可能发送数据。另行核对实际目的地、获准的输入和日志留存策略。
+- SoulRun 本身不建立网络连接，也不调用模型。宿主可能把开场指令、`ctx.text` 和用户原话发送给提供方。
+  宿主绑定的传输、登记脚本和业务程序工具也可能发送数据。应分别核对各自的目的地、获准输入、留存和权限。
   声明支持某项能力不等于获得使用许可。
 - `soulrun_cache_dir` 里的运行数据就是对话本身：用户的消息、模型的报告、门的问题和回答。`.soulrun/entries/<N>.txt` 保存命令行
   打印过的那一轮的全文。SoulRun 不加密其中任何内容。应限制文件系统权限，不把这个目录放在共享或同步的位置，并在数据分级要求时
   使用加密存储。
 - SoulRun 新建运行目录、或第一次接管一个没有忽略文件的目录时，尝试写入内容为 `*` 的 `.gitignore`；这是尽力而为，须核对它确实存在。
   之后归目录的主人决定。
-  放运行的目录（不论是调用方指定的还是默认的）必须是新的、空的（`.gitignore`、引擎自己的运行和系统文件不算），或者 SoulRun 本来就在
-  里面放运行的，而且不能放着引擎程序；别的目录一律拒绝，运行数据不会混进别的文件中间。在 Linux、macOS 上，SoulRun 新建的运行目录只有
-  自己能读（700）；别的用户能打开时 `soulrun --doctor` 会提醒。
+  应使用专用运行目录。首次使用时拒绝无关文件，允许已有运行数据、忽略文件和部分系统文件。
+  目录中已有 `.soulrun` 时不再用首次检查阻挡混入的其他数据。存放引擎程序的目录仍被拒绝。
+  在 Linux、macOS 上创建运行根时请求 `0700`。请核实实际权限；`soulrun --doctor` 可提醒其他用户的访问风险。
 - Windows 保持 `0o700` 创建策略。Python 3.11.10 / 3.12.4 及以后次版本可能应用受限令牌无法使用的受保护 DACL。
-  1.0.2 仍有此限制（S1），不自动继承或放宽 ACL。预建目录必须本来就被宿主允许且适合敏感数据；预建和 `.gitignore` 均不证明私有。
+  1.0.3 仍有此限制（S1），不自动继承或放宽 ACL。预建目录必须本来就被宿主允许且适合敏感数据；预建和 `.gitignore` 均不证明私有。
   `--doctor`父目录写入探针不验证尚不存在的子目录后续访问能力，也不验证其他用户的权限。
 - `session_id` 只用来区分对话，不是身份认证。服务互不信任用户的宿主，必须给每个信任域单独的 `soulrun_cache_dir`（或代理目录），
   并自行做访问控制。使用 `SOULRUN_MANAGED_CACHE_PARENT` 时，为每个信任域单独准备受限父目录。摘要区分构建，不区分用户。
@@ -213,7 +215,9 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   `soulrun(cmd="gate-answer", answer=...)` 交的回答也一样：工具参数里仅有临时文件路径，不含答复正文。
   请限制临时目录访问权限。清理只是尽力而为；中断或删除失败可能留下原文，请在本机核查残留。两个示例也从文件或
   标准输入读用户的话。命令行上的一轮有了运行以后，SoulRun 尝试把输入文件移到该场的 `_soulrun/message.<n>.txt`；
-  迁移失败时核对原路径，文件可能留在原处或被放回。加 `--keep-message-file` 或没有运行时留在原处。
+  迁移失败时核对原路径。若首次使用只受消息文件阻挡，命令行可能把原件暂移到 `soulrun-message-*/`，
+  未创建运行时尝试放回。发生中断还须核对私有临时目录。`--keep-message-file` 禁用两次移动；
+  原件应放在缓存根之外。无论是否保留原件，运行中都可能记录消息。
   敏感文字应使用标准输入或私有文件。在命令行上，SoulRun 还会在引擎回复后面打印要给人看的块的
   正文，由模型展示给人：这是运行自己的公开内容，有宿主程序时宿主同样会展示给人。
 - 代理目录里的 `aiap/aiap_list.py`、`aisp/aisp_list.py`（登记脚本）会被引擎在每场运行里用运行 SoulRun 的解释器执行，并改写旁边的
@@ -233,7 +237,8 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   会被拒绝（`ENGINE_NAME_CLASH`），绝不拿来用。
 - 用 `soulrun --verify-engine` 核对装好的副本：每个引擎文件都和 `engine_manifest.json` 里记下的 SHA-256 比对，改动、缺少或多出的
   文件都会报出来；清单里的文件列表算不出它记下的总摘要时也会报出来。清单是和引擎一起装上的，所以它证明不了没人同时改了文件、
-  列表和总摘要；要防这种情况，拿 `soulrun --engine-info` 的 `installed_digest_now`（从文件本身算出来的）和发布处公布的摘要比对。
+  列表和总摘要；请将 `soulrun --engine-info` 的 `installed_digest_now`（从文件本身计算）与独立取得的目标构建摘要比对。
+  这与下载归档的 SHA-256 核对是两件事。`--engine-info` 和 `--doctor` 可能包含本机路径；反馈时只分享必要字段。
 - 下面这些情况 `tools/check_dist.py` 会让构建失败：引擎文件夹里的文件不正好是清单要装的那一批；缺了 SoulRun 自己必需的文件；
   带进了缓存、运行数据、留底的引擎、仓库文件夹或 `.env` 文件；声明了运行时依赖；带了 SoulRun 不发的文件（wheel 里只能有
   `src/soulrun` 的文件，源码包里只能有 pyproject.toml 的 sdist 名单里的，加上构建工具自己加的 `PKG-INFO`、`pyproject.toml`、
@@ -263,4 +268,4 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. www.soulrun.dev

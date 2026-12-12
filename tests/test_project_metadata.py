@@ -25,7 +25,7 @@ def test_soulrun_has_no_runtime_dependencies():
 
 def test_release_metadata_uses_project_publisher_identity():
     assert PYPROJECT["project"]["authors"] == [
-        {"name": "AIXP Labs", "email": "noreply@SoulRun.dev"},
+        {"name": "SoulRun.dev", "email": "noreply@SoulRun.dev"},
     ]
     assert not PYPROJECT["project"].get("maintainers")
     assert PYPROJECT["project"]["license"] == "Apache-2.0"
@@ -231,6 +231,30 @@ def test_local_credential_directory_ignore_is_exact_and_keeps_public_examples(tm
         'examples/aws/session.json', 'examples/ssh/session.json']
 
 
+LF_PATTERNS = ("*.py", "*.json", "*.md", "*.yml", "*.yaml", "*.toml", "*.txt", "*.typed",
+               ".gitignore", ".gitattributes", "LICENSE", "NOTICE")
+
+
+def _noncanonical_lines(data: bytes) -> bool:
+    return bool(data) and (b"\r" in data or not data.endswith(b"\n") or data.endswith(b"\n\n"))
+
+
+@pytest.mark.parametrize("data, invalid", [
+    (b"", False), (b"one\n\ntwo\n", False), (b"one\\r\\n\n", False),
+    (b"one\r\ntwo\r\n", True), (b"one\ntwo\r\n", True), (b"one\rtwo\n", True),
+    (b"one", True), (b"one\n\n", True),
+])
+def test_line_endings_are_checked_before_text_decoding(data, invalid):
+    assert _noncanonical_lines(data) is invalid
+
+
+def test_project_text_has_lf_and_one_final_newline():
+    files = [p for p in committed_files(ROOT) if any(p.match(pattern) for pattern in LF_PATTERNS)]
+    assert ROOT / "src/soulrun/soulrun_aiap/python_tools/lib/native_input.py" in files
+    assert ROOT / ".github/workflows/ci.yml" in files
+    assert not [p.relative_to(ROOT).as_posix() for p in files if _noncanonical_lines(p.read_bytes())]
+
+
 def test_generated_files_keep_lf_line_ends_on_every_checkout():
     """The generated files and the guide are written with LF line ends and checked byte for byte (a newer engine
     brought in and taken back out must leave every file as it was). A Windows checkout with core.autocrlf would
@@ -240,7 +264,11 @@ def test_generated_files_keep_lf_line_ends_on_every_checkout():
         if line.strip() and not line.lstrip().startswith("#"):
             pattern, *attributes = line.split()
             rules[pattern] = attributes
-    assert rules.get("/src/soulrun/soulrun_aiap/**") == ["-text"]
+    engine = "/src/soulrun/soulrun_aiap/**"
+    assert rules.get(engine) == ["-text", "!eol"]
+    for pattern in LF_PATTERNS:
+        assert rules.get(pattern) == ["text", "eol=lf"]
+        assert list(rules).index(pattern) < list(rules).index(engine)
     for name in ("engine_manifest.json", "engine_node.aisop.json", "_agent_text.py", "guide.txt"):
         assert rules.get(f"/src/soulrun/{name}") == ["text", "eol=lf"], name
     assert rules.get("/tests/soulbot_samples.json") == ["text", "eol=lf"]                # recorded by a tool, checked too

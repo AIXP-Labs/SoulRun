@@ -8,8 +8,8 @@ engine's text expects to find on a machine, the CI pins, and the commands requir
 
 For the Chinese version, see [DEPENDENCIES_CN.md](DEPENDENCIES_CN.md).
 
-The 1.0.2 update keeps the existing constraints and adds `pytest-xdist` to `dev` only. See the
-[local qualification summary](README.md#soulrun-102-local-qualification) for the current build scope.
+SDK 1.0.3 retains the 1.0.2 constraints. `pytest-xdist` remains a development-only dependency. See the
+[local qualification summary](README.md#soulrun-103-local-qualification) for the current build scope.
 The dated results below apply to their recorded inputs.
 
 ## 1. Version Policy
@@ -40,11 +40,11 @@ The dated results below apply to their recorded inputs.
 
 | Surface | Supported range | Versions verified locally |
 |---|---|---|
-| SoulRun Python | `requires-python = ">=3.11"` declares a minimum, not an upper bound | 1.0.2: Windows and Ubuntu source suites on 3.11–3.15, installed wheel on 3.12. Python 3.16.0a2 was a separate local compatibility check, not a supported CI target or a full development toolchain qualification. |
-| CI matrix | tests: Ubuntu and Windows × 3.11, 3.12, 3.13, 3.14, 3.15; package build and tests of the installed wheel: Ubuntu and Windows × 3.12 | 12 configured jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml); the exact 1.0.2 release commit needs its own hosted result. Local checks and older 1.0.0 CI cannot substitute for it |
+| SoulRun Python | `requires-python = ">=3.11"` declares a minimum, not an upper bound | SDK 1.0.3, 2026-12-12: Windows and Ubuntu (WSL) source suites on 3.11–3.15, installed wheel on 3.12. Python 3.16.0a2 was a targeted check only, not a CI target or full toolchain qualification. |
+| CI matrix | Source: Ubuntu and Windows × 3.11–3.15. Package: both × 3.12. | [12 jobs](.github/workflows/ci.yml). The Windows venv Map regression is a step in the package job. Verify the exact release commit separately. |
 | The `python` a model's shell finds (every engine tool in the entry-path form; a sub-agent's engine tools and a program's own `python ...` tools in every form) | a compatible Python; use an interpreter meeting SoulRun's declared minimum, and any program-specific requirements | reported by `soulrun --doctor`: none found is a `FAIL` in every form; discovery alone does not qualify a business program |
 
-The following is retained **November 11 history**, not the latest 1.0.1 measurement. The checks on digest `9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`
+The following is **2026-11-11 history**, not a measurement of SDK 1.0.3. The checks on digest `9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`
 ran each Ubuntu SDK line separately (911 passed / 4 skipped / 915 total) and Windows 3.12.9
 (912 passed / 3 skipped / 915 total). Windows 3.11–3.15 SDK and cold-install evidence is inherited from
 the exact unchanged payload. These local Python 3.15 results are not hosted-CI evidence or a support-policy change.
@@ -73,8 +73,8 @@ None. Installing SoulRun installs SoulRun and the engine files listed in its man
 | `release` | build | `>=1.5.0,<2` | 1.5.0 (prior frozen-artifact build environment) |
 | `release` | twine | `>=7.0.0,<8` | 7.0.0 (isolated strict-validation environment) |
 
-- **tzdata** gives `zoneinfo` its data where the system has none (Windows), so a development environment reads
-  named zones as a run does. No test needs it: without it the engine falls back to local time and
+- **tzdata** supplies the IANA database when Python cannot find one, notably on Windows.
+  It is not required to run SoulRun. If a requested zone cannot be read, the engine falls back to local time and
   `soulrun --doctor` warns.
 - **twine 7.0.0** strictly checked the prior frozen wheel and source archive, not artifacts for later prose changes.
 - The build backend is `hatchling>=1.31.0,<2`; the recorded build environment used 1.32.4.
@@ -135,7 +135,9 @@ evidence that every allowed future version works. No constraints were changed me
 
 ## 7. Required Verification
 
-The same steps as CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+To reproduce the [CI checks](.github/workflows/ci.yml), use separate source and package environments.
+The package commands below assume a clean CI checkout. For local builds use the named files in
+[the packaging checklist](INSTALL.md#七构建与产物验证) instead.
 
 ```bash
 # Python - CI's test job (Ubuntu and Windows, Python 3.11 to 3.15)
@@ -156,9 +158,10 @@ python tools/check_dist.py                # every soulrun-* file in dist/
 python -m twine check --strict dist/*
 ```
 
-Then test the wheel in a **new environment** with `SOULRUN_TEST_INSTALLED=1`. Use the
-[Bash commands](CONTRIBUTING.md) or the [PowerShell example](INSTALL.md) in section 7, taking the wheel from
-`dist/` for the commands above. Windows uses `-n 3 --dist=load --maxschedchunk=4` for both suites; Ubuntu runs serially.
+Test the wheel in a **new environment** with `SOULRUN_TEST_INSTALLED=1`. The [Bash](CONTRIBUTING.md) and
+[PowerShell](INSTALL.md#七构建与产物验证) examples use `release-dist/`; substitute `dist/` only if that is the
+directory you just built into. Windows uses `-n 3 --dist=load --maxschedchunk=4` for both full suites; Ubuntu
+runs serially. The extra Windows Map check runs serially under a separate venv launcher.
 
 A release is built into a new, empty folder, its two files
 checked by name (with `twine check --strict`), their sizes and SHA-256 recorded, and only those two files

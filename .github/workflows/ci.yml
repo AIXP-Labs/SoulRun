@@ -112,3 +112,14 @@ jobs:
         env:
           SOULRUN_TEST_INSTALLED: "1"
         run: python -m pytest -rs ${{ runner.os == 'Windows' && '-n 3 --dist=load --maxschedchunk=4' || '' }}
+
+      - name: Verify Map workers under the Windows venv launcher
+        if: runner.os == 'Windows'
+        env:
+          SOULRUN_TEST_INSTALLED: "1"
+        run: |
+          python -m venv "$RUNNER_TEMP/map-venv"
+          py="$RUNNER_TEMP/map-venv/Scripts/python.exe"
+          "$py" -m pip install "$(ls dist/*.whl)[dev]"
+          "$py" -I -c "import sys; assert sys.prefix != sys.base_prefix"
+          "$py" -m pytest -rs tests/test_map_first_dispatch.py tests/test_map_first_settlement.py tests/test_bounded_map_owner.py tests/test_bounded_map_pair_owner.py

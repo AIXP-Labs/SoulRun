@@ -10,7 +10,7 @@
 
 [快速开始](#快速开始) · [Python API](#用法) · [CLI](#命令行) · [宿主](#给宿主用的入口) ·
 [接续运行](#接着一场运行) · [隐私](#隐私与本机文件) · [已知限制](#已知限制) ·
-[当前验收](#soulrun-102-本地验收范围) · [文档地图](docs/README.md)
+[当前验收](#soulrun-103-本地验收范围) · [文档地图](docs/README.md)
 
 ## SoulRun 是什么？
 
@@ -60,7 +60,7 @@ SoulBot、[SoulAgent](https://soulagent.dev)、脚本和终端都可以接入同
 | **从不替用户编话** | 没有话、点名了一个程序时，用空消息运行它；需要话的程序经引擎的人类主权疑惑门去问人。SoulRun 从不替人写请求。 |
 | **从不替人选** | 指定的程序就用指定的，绝不悄悄换掉；哪个候选合用户的话由引擎判断，拿不准就交给人。 |
 | **从不替人答** | 门和疑惑原样给人看；人的回答作为一条普通消息回来。SoulRun 里没有任何东西会回答问题；运行停在门上、等人回答时，标明不是人说的那一轮（`human_turn=False`）会被拒绝（`HUMAN_REPLY_REQUIRED`）。 |
-| **不悄悄退回默认** | 设了但用不了的值会报错，带固定的错误码，绝不悄悄换成默认值。 |
+| **不悄悄改目录** | 显式指定的缓存位置不可用时会报错，不静默换目录。引擎设置另有默认值，请核对 `--doctor` 的警告。 |
 | **运行数据留在本机** | SoulRun 自己不建立网络连接，宿主和程序工具可能发送数据。请保护运行目录，并在使用消息文件后核对原路径。见[隐私与本机文件](#隐私与本机文件)。 |
 | **记录执行依据** | 每场运行都记录实际使用的目录及其选择依据。`soulrun --doctor` 报告本地运行条件和警告。 |
 
@@ -77,7 +77,7 @@ SoulBot、[SoulAgent](https://soulagent.dev)、脚本和终端都可以接入同
 | Python 3.11+ | 这是最低版本，不代表所有更新的解释器都已验收。见[已验证测试基线](#已验证测试基线)。 |
 | 模型所在环境能找到 `python` 命令 | 默认简装形式的主对话使用运行 SoulRun 的解释器；入口路径形式、子代理和业务程序可能按名称调用 `python`。`soulrun --doctor` 会检查两者，找不到 `python` 时报告失败。 |
 | 需要模型时有可接入模型的宿主 | 宿主发送指令和用户消息，提供所需工具并展示回复。查看帮助、核对安装不需要模型。 |
-| Windows 上的时区数据 | python.org 的 Python 要 `python -m pip install tzdata`（见[已知限制](#已知限制)） |
+| Windows 上的具名时区 | 若 `--doctor` 提示缺少数据，在相应解释器中安装 `tzdata`（见[已知限制](#已知限制)） |
 
 ### 安装
 
@@ -87,17 +87,21 @@ SoulBot、[SoulAgent](https://soulagent.dev)、脚本和终端都可以接入同
 python -m pip install soulrun
 ```
 
-这装的是兼容的已发布版本，不一定是本文说明的 SDK `1.0.2` 和内核 `1.0.3`。如需固定发行版，替换
+这装的是兼容的已发布版本，不一定是本文说明的 SDK `1.0.3` 和内核 `1.0.3`。如需固定发行版，替换
 `python -m pip install "soulrun==<version>"` 中的占位符。从 GitHub 安装发行版须固定已核验的标签或完整提交，
 不断变化的 `main` 是开发源码。本地候选应使用已核对 SHA 的 wheel 或获准源码，不从包索引安装。
-见[安装选项](INSTALL.md#十一安装方式速查)与[本地验收范围](#soulrun-102-本地验收范围)。
+见[安装选项](INSTALL.md#十一安装方式速查)与[本地验收范围](#soulrun-103-本地验收范围)。
 
-装好以后核对：
+用宿主实际运行的解释器核对。已有安装可能已经满足 pip 的要求，比较不同构建时请用全新环境。
 
 ```bash
 python -m soulrun --version        # SDK 版本和内置引擎版本
-python -m soulrun --verify-engine  # 用实际安装的同一解释器核对引擎字节
+python -m soulrun --verify-engine  # 核对已装引擎与本地清单
+python -m soulrun --engine-info    # 在本地查看，输出包含安装路径
 ```
+
+SDK 1.0.2 和 1.0.3 都显示内核 1.0.3。请将 `installed_digest_now` 与所选构建的可信内核摘要比对。
+这不是 wheel 或源码包的 SHA-256。
 
 要改 SoulRun 本身、跑它的测试，在本仓库的一份检出里可编辑安装：`python -m pip install -e ".[dev]"`；构建和发布见 [INSTALL.md](INSTALL.md)。
 
@@ -111,8 +115,8 @@ python -m soulrun --doctor
 python -m soulrun --user-message-file msg.txt --keep-message-file --host-tool agent=false
 ```
 
-第二条命令准备本地运行并打印这一轮的指令，不会连接模型或自动跑完整个程序。
-`--keep-message-file` 让原文件留在原处；运行记录里仍可能保存消息正文。
+自检通过并核实警告后，再执行第二条命令。它只准备本地一轮，可能返回需要人回答的问题，而不是执行指令；
+不会连接模型或自动跑完整个程序。`--keep-message-file` 保留原文件，运行记录里仍可能保存消息正文。
 
 **使用 Python 接入时**，`message` 是用户原话。展示、保存和调用模型的函数由宿主提供，每个对话使用稳定的 `session_id`。
 
@@ -174,7 +178,7 @@ SoulRun 准备本轮
 | 什么 | 在哪 |
 |---|---|
 | 引擎（程序） | 安装好的 `soulrun` 包里面，只读 |
-| 运行 | `soulrun_cache_dir`——默认是代理目录（不指定时就是当前目录）里的 `.soulrun_cache`，或者你指定的那个目录。只放运行数据。放着引擎程序的目录（比如 SoulBot 代理自己的引擎文件夹）会被拒绝，免得两个引擎共用一批运行；已经放着别的文件的目录也会被拒绝。删掉它就删掉了所有运行，包括没跑完的 |
+| 运行 | `soulrun_cache_dir`，通常是代理目录下的 `.soulrun_cache`。请使用专用目录。首次使用时拒绝无关文件，任何时候都不能在此放置引擎程序。删除它也会删除未完成的运行。 |
 | 你的程序 | `aiap_dir`、`aisp_dir`（默认是代理目录里的 `aiap/`、`aisp/`） |
 
 ### Windows运行目录权限
@@ -297,15 +301,15 @@ ctx = soulrun(user_message=answer, session_id="conversation-1", host_tools={"age
 | `aiap_dir`、`aisp_dir` | `agent_dir` 下面的 `aiap`、`aisp` | 放着很多程序的大目录 |
 | `aiap`、`aisp` | 不指定 | 指定某一个程序：目录路径、它的入口文件，或者到上面的大目录里按名字找 |
 | `agent_dir` | `SOULRUN_AGENT_DIR`，再没有就是当前目录 | 代理目录：放你的程序的目录，程序在它下面的 `aiap/`、`aisp/` 里（这是 SoulBot 的叫法，它的每个代理都有一个这样的目录） |
-| `soulrun_cache_dir` | 非受管模式：`SOULRUN_CACHE_DIR`，未设则为 `<agent_dir>/.soulrun_cache` | 放运行的目录。它必须是新的、空的，或者本来就是 SoulRun 的。别和 `cache_dir` 混了：那是里面的一场运行。相对路径按当前目录解析，不按代理目录。见[受管缓存根](#soulrun-102-本地验收范围)。 |
+| `soulrun_cache_dir` | 非受管模式：`SOULRUN_CACHE_DIR`，未设则为 `<agent_dir>/.soulrun_cache` | 放运行的目录。它必须是新的、空的，或者本来就是 SoulRun 的。别和 `cache_dir` 混了：那是里面的一场运行。相对路径按当前目录解析，不按代理目录。见[受管缓存根](#soulrun-103-本地验收范围)。 |
 | `user_id`、`channel`、`model`、`host_fences`、`host_tools`、`human_turn`、`host_turn_id`、`origin_type` | 引擎的默认 | 宿主对这一轮知道的事。不给 `host_tools` 等于说宿主**能**派子代理：不能的宿主要写 `{"agent": False}` |
 | `slim_program` | 开 | 简装形式，见[程序形式](#程序形式)；给 `False`（`SOULRUN_SLIM_PROGRAM=false`、`--no-slim-program`）就是入口路径形式，也就是 SoulBot 的文字 |
 | `inline_program` | 关 | 试验性的第二步形式，见[程序形式](#程序形式)；开了它就不用简装形式，不能和 `slim_program=True` 同时给。两个开关只收 `True`、`False` 或不给；对应的环境变量只认 1/true/yes/on 和 0/false/no/off（空值算没设），别的值报 `SWITCH_INVALID` |
 | `cmd` | — | 改为运行一个引擎命令；不能和 `user_message` 同时给。命令自己的选项写成关键字参数（`node=`、`payload=` 等），另有 `args=[...]`、`stdin=`、`timeout=`；SoulRun 自己的参数不能和它一起给（`ARGUMENT_NOT_FOR_CMD`） |
 
-设了但用不了的值会报错，SoulRun 从不悄悄退回默认值。每个错误都是 `soulrun.SoulRunError`，带固定的 `code`、出问题的 `field`
-和应当是什么（`expected`）：调用本身不对是 `UsageError`，带着的引擎载入不了是 `EngineUnavailable`；引擎自己报的错保留引擎的错误码。
-错误码的清单见 [GUIDE.md](GUIDE.md)。
+显式指定的目录不可用时，SoulRun 不擅自改用其他目录。`soulrun.SoulRunError` 带固定的 `code`，
+在已知时提供出错的 `field` 和期望值 `expected`。调用不对是 `UsageError`，引擎无法加载是 `EngineUnavailable`；
+引擎自身的错误保留原错误码。常见情况见 [GUIDE.md](GUIDE.md)。
 
 ### 用哪一个程序
 
@@ -354,22 +358,30 @@ soulrun --user-message-file msg.txt --no-slim-program   # 入口路径形式（S
 soulrun --version                                    # SoulRun 的版本号和带着的引擎的版本号
 soulrun --engine-info                                # 带的是哪一份引擎（JSON）
 soulrun --verify-engine                              # 逐个文件核对带着的引擎和记下的 SHA-256
-soulrun --doctor                                     # 运行需要的东西是否都齐了？不留下任何东西
+soulrun --doctor                                     # 检查代理目录，不启动运行
 ```
 
-`soulrun --doctor`（需要时照一场运行会拿到的样子加 `--agent-dir`、`--soulrun-cache-dir`、`--aiap-dir`、`--aisp-dir`、`--aiap`、`--aisp`
-和程序形式的开关 `--slim-program`、`--no-slim-program`、`--inline-program`，以及 `--json`）每项检查打印一行——`OK`、`WARN` 或
-`FAIL`：版本号、引擎文件和清单是否一致、简装程序是不是由这份引擎生成的、SoulRun 调用的引擎接口、模型的命令行找到的 `python`、
-时区数据、带这些开关的运行会用哪种程序形式、引擎自己读的环境变量（`CACHE_NUM` 决定留几场运行）、代理目录和里面的程序（还有放错目录的程序、引擎会运行的登记脚本）、放运行的目录（真的建一个文件试写、马上删掉——Windows 上
-常用的那种判断只看「只读」属性）、它缺 `.gitignore` 或者（Linux、macOS 上）别的用户能打开、没有跑完的运行，以及 Windows 上放运行的
-目录深到引擎的文件会达到 260 字符上限。它不运行任何程序。有检查不通过时返回 `1`；只有提醒时不算失败。
+按实际运行传入路径（`--agent-dir`、`--soulrun-cache-dir`、`--aiap-dir`、`--aisp-dir`）、指定程序
+（`--aiap`、`--aisp`）及程序形式（`--slim-program`、`--no-slim-program`、`--inline-program`）进行
+`soulrun --doctor` 自检。默认每项一行；加 `--json` 则返回一个含 `ok` 和 `checks` 的对象。
+有 `FAIL` 时返回 `1`，只有警告不算失败。
+
+- **引擎与环境**：版本、清单、简装程序、宿主接口、模型侧 Python、时区及引擎设置（含 `CACHE_NUM`）。
+- **代理目录**：程序、放错位置的包和登记脚本。自检不执行这些脚本。
+- **运行目录**：写入权限、缺少 `.gitignore`、Unix 权限、未结束的运行及 Windows 路径长度限制。
+
+写入检查会创建临时文件并尝试删除。运行目录不存在时，仅检查最近的已存在父目录，不创建缺失的目录，
+也不能证明新目录可写或私有。报告可能含路径和程序名，请留在本地。
 
 用户的话只从文件或者标准输入读，不直接写在命令行上。开头的字节顺序标记（BOM，记事本和 PowerShell 存文件时常带）会被去掉，
 命令行和 Python 调用都一样：它不是用户说的话，而且引擎认不出它后面的「继续」。带字节顺序标记的 UTF-16 文件（Windows PowerShell 5.1
 用 `>` 写出来的就是这种）也能读；其它不是 UTF-8 的一律拒绝（`MESSAGE_NOT_UTF8`），不去猜。这一轮有了运行以后，SoulRun
 尝试把文件移到 `<运行>/_soulrun/message.<n>.txt`；迁移失败时核对原路径，文件可能留在原处或被放回。
-加 `--keep-message-file` 就留在原处；还没开始运行就要问人时也留在原处，回答时还要用。
-新运行根中只有消息文件时，不妨碍这个目录被使用。
+没有运行时，命令行保留原件或尝试将它放回。
+
+将输入文件放在新缓存根之外。默认情况下，如果首次使用目录只受消息文件阻挡，命令行会先暂时移开该文件再试。
+`--keep-message-file` 禁用这一步，此时相同布局可能报 `SOULRUN_CACHE_DIR_NOT_EMPTY`。
+应使用私有临时目录；若中断，除原路径和运行目录外也要检查临时目录。
 
 在命令行上打印的一轮，SoulRun 和模型之间没有宿主程序把引擎用引用行点名的块（计划、节点块和其中的消息、门、终答、证据）展示给人：
 模型自己就是宿主。打印的文字里写明这一点（`[SOULRUN SCREEN]`）；每条引擎回复之后，命令行把它点名的块的正文打印在
@@ -386,14 +398,17 @@ soulrun --doctor                                     # 运行需要的东西是�
 
 ## 给宿主用的入口
 
-`soulrun.host` 把宿主在模型说话前后要调用的引擎函数交出来，宿主不用知道引擎在哪里：
+以下是**接口速查，不是一串要依次运行的命令**。对模型回复，按[第一次调用](#第一次调用)的顺序展开引用、
+确认展示，再按实际保存状态调用一次 `host.after_turn`。它已调用 `host.observe` 和 `host.finalize`；
+仅分开调用后两者不会登记菜单送达。
 
 ```python
 from soulrun import host
 
-# 每一轮
+# 模型回复，不含本地帮助或运行前的提问
 host.expand_refs(reply, cache_dir=ctx.cache_dir)      # 人看到的回答：正文，不是引用
-host.after_turn(ctx.cache_dir, reply)                 # 每一轮之后：登记已送到的提问菜单，记下说了什么
+host.after_turn(ctx.cache_dir, reply)                 # 展示并保存后调用
+# 自行管理送达的宿主可分步调用
 host.observe(cache_dir, reply)                        # 单独做 after_turn 的第二步：记下模型说了什么
 host.finalize(cache_dir)                              # 单独做 after_turn 的最后一步：回答已经存好
 # 人按停止、宿主重启、模型断线
@@ -472,6 +487,11 @@ SoulBot 怎样接 SoulRun，以及宿主必须守的几条（一个进程只用�
 封权不证明旧进程退出；结果不明的外部操作先核对，不重做。不同有效检查点的换人单独计数，同一进度的重复失败仍受原两次限制。
 报告本身不授予换人或续跑权限；受保护宿主事件及运行记录写域的资格另行审查，本轮没有恢复资格的开关。
 
+**须由宿主显式启用的 SDK 能力。** 受信宿主可为受支持的本机图显式调用 `host.bind_bounded_map`。
+它不是通用并行调度器，也不是命令行开关。Windows CPython 虚拟环境下直接启动工作进程并保留虚拟环境。
+回执不匹配仍无法通过校验；结果不明时不能当成一次全新操作重试。
+适用范围见[宿主接口说明](GUIDE.md#116-显式绑定原生等待和受信本机-map)。
+
 ---
 
 ## 引擎
@@ -489,11 +509,11 @@ python tools/upgrade_engine.py --restore .engine_backups/<保留的那份>      
 它先核对：简装程序能由新引擎生成、新引擎照 SoulRun 的调法接得住每个调用、点名一个程序能建出一场运行（不接模型），以及找得到
 SoulBot 的代理模板、而且它还带着这些文字时，固定文字一致；其中任何一项不通过，什么都不改。之后把被换掉的引擎留底在 `.engine_backups/`，整份复制进新引擎，
 写清单，重新生成简装程序。版本号不变而内容变了，要显式加 `--same-version`。`--restore` 先核对留底的归档、以及 SoulRun 能不能用它，
-再放回去；现在的 SoulRun 调不了的旧引擎，要连同它当时的 SoulRun 一起恢复。`--legacy-clean` 选用给引擎较早的开发树用的旧清理工具（它会改写文字，
+再放回去；当前 SDK 无法调用的旧引擎会被拒绝，需另行恢复原 SDK 环境，工具不代装。`--legacy-clean` 选用给引擎较早的开发树用的旧清理工具（它会改写文字，
 并把版本号写进引擎）；它拒绝 SoulRun 自己的引擎，这份引擎不用它。SoulRun 自己的版本号不会被动到，这里没有哪条命令会发布安装包。
 
 - `src/soulrun/engine_manifest.json` 记着引擎的版本和每个文件的 SHA-256；`soulrun --verify-engine` 拿装好的副本和它核对。
-- SoulRun 的版本号只担保 SoulRun 自己的部分（[GOVERNANCE.md](GOVERNANCE.md#versioning)）。引擎产出的东西随引擎版本变，不在这个担保里：
+- SoulRun 的版本号只担保 SoulRun 自己的部分（[GOVERNANCE.md](GOVERNANCE.md#versioning)）。引擎内部细节可能随构建变化，不在这个担保里：
   `ctx.data`、`host.engine()` 拿到的模块、宿主入口交回的字典里引擎放的内容、引擎自己的错误代码、一场运行里的文件。第二步形式也
   不在里面；简装形式自己那几段文字的措辞会随引擎配合改进，也不在里面。换了引擎一定记进 CHANGELOG。
 - 导入规范引擎时保留原始运行文件和其中的功能选择器。即使版本号相同，也用安装清单确认准确构建。
@@ -621,11 +641,25 @@ python -m pytest -rs                                          # SoulRun 自己�
 
 ### 已验证测试基线
 
-#### SoulRun 1.0.2 本地验收范围
+#### SoulRun 1.0.3 本地验收范围
 
-本说明对应 SDK `1.0.2`、规范引擎 `1.0.3`。下列是本地证据，不证明远端 CI、包索引发布或生产资格。
+本构建对应 SDK `1.0.3`、规范引擎 `1.0.3`。[Windows 虚拟环境 Map 修正](CHANGELOG.md#103---released-2026-12-12)
+改变了引擎摘要，未改引擎版本号。未完成的运行应保留原构建。
 
-当前安装内核资源：123 份。摘要：`08b15a45306f619573f40d67a1959b47f017d2bf104ebd2941f733e187519e92`。
+当前安装内核资源：123 份。摘要：`d340f8d0e81941e5315430e29a549c341919dd5f1f11be2e37d8700341b5b84f`。
+
+**本地验收，2026-12-12。** 两次快照使用同一内核。数字按每组列出，不相加。
+第二次在修改 README 后重新构建。两次均不覆盖后续文档修改。
+
+| 快照及范围 | Windows | WSL 中的 Ubuntu |
+| --- | --- | --- |
+| 首次：Python 3.11–3.15 源码及 3.12 wheel 安装态 | 1980 项通过 / 5 项跳过 | 1943 项通过 / 42 项跳过 |
+| 重建 wheel：Python 3.12 | 基础解释器和 venv 启动器各 1980 项通过 / 5 项跳过 | 1943 项通过 / 42 项跳过 |
+| 重建 wheel：Python 3.16.0a2，仅定向 | 42 项通过 | 42 项通过 |
+
+这些组均无失败。跳过取决于平台、是否有独立宿主仓库和安装方式。首次快照另在 Windows 的
+Python 3.11、3.13、3.14、3.15、3.16.0a2 虚拟环境中验证 Map，每组 39 项全部通过。
+预发行版不在 CI 矩阵中。这些结果不证明远端 CI 已覆盖后续提交，也不代表包索引已发布或生产已验收。
 
 早期 106 和 124 份资源的验收不适用于当前构建。SoulRun 识别并拒绝 E3 独占新建请求，不携带其可执行绑定或提供器。私有 E3 运行保留在原构建。此构建支持原生具名子图完成回传，以及由受信宿主显式提供的子图输入。宿主可为一次原生节点访问
 交付选定的输入，提供方会话、工具权限和人工决定仍由宿主控制。
@@ -633,6 +667,10 @@ python -m pytest -rs                                          # SoulRun 自己�
 运行 `soulrun --version` 核对两个版本，运行 `soulrun --verify-engine` 校验安装后的资源字节。同一个版本号不足以
 识别构建。升级边界见 [1.0.2 变更](CHANGELOG.md#102---released-2026-12-12)。下表每行对应当时的独立快照，
 结果不可相加，也不能当作后来源码、制品或部署的验收结果。
+
+<a id="soulrun-102-本地验收范围"></a>
+
+**早期快照（截至 SDK 1.0.2）**
 
 | 证据 | 适用范围 |
 | --- | --- |
@@ -715,7 +753,7 @@ python -m pytest -rs                                          # SoulRun 自己�
 [验证范围](docs/verification-1.0.0.md)。
 
 这份历史记录形成时，[CI 矩阵](.github/workflows/ci.yml)刚在 Windows 和 Ubuntu 上加入 Python 3.15，
-当时这些任务尚未运行。当前情况见[本地验收范围](#soulrun-102-本地验收范围)。
+当时这些任务尚未运行。当前情况见[本地验收范围](#soulrun-103-本地验收范围)。
 旧构建表保留在[验证历史归档](docs/verification-1.0.0.md#readme-history-archive)。
 
 </details>
@@ -729,12 +767,11 @@ python -m pytest -rs                                          # SoulRun 自己�
 ```bash
 python -m pip install -e ".[dev]"           # 可编辑安装，含测试工具
 python -m pip install -e ".[dev,release]"   # 同时安装构建与发布工具
-python -m build                             # 构建 wheel 和源码包
+python -m build --outdir release-dist       # 每次构建都用新的空目录
 ```
 
-请在另一个干净环境中验证生成的 wheel，不要在可编辑安装的环境中验收它。
-
-详细的安装、打包与发布见 [INSTALL.md](INSTALL.md)。
+按文件名检查 wheel 和源码包，分别记录大小和 SHA-256。在另一个干净环境中验收 wheel，不使用可编辑安装的环境。
+详见[构建与产物验证](INSTALL.md#七构建与产物验证)。
 
 ---
 
@@ -799,12 +836,12 @@ python -m build                             # 构建 wheel 和源码包
   这一条命令；引擎自己打印的回复就已经超限时（它能折叠的都折叠了），会把长输出存进文件的命令行工具照样存，点名那一部分的一行跟在后面。
 - **退回的轮次仍会自己读文件。** 用入口路径形式交出的轮次（简装程序做不出来，或者这段对话在简装形式下出过问题）带的是 SoulBot
   的开场指令，所以模型会自己读 `main.aisop.json`、用 shell 里的 `python` 运行引擎的工具。带中断提醒的轮次不会退回。
-- **测过的平台。** Windows 和 Ubuntu 的范围见[当前本地验收](#soulrun-102-本地验收范围)。
+- **测过的平台。** Windows 和 Ubuntu 的范围见[当前本地验收](#soulrun-103-本地验收范围)。
   本地测试和文档修订不证明远端 CI 或所有宿主均合格；macOS 未测。
 - **Windows 上的时区。** 模型服务商说额度几点恢复并点名时区时（如「resets 2pm (America/New_York)」），引擎用 `zoneinfo` 读那个时区；
   读不到这个时区时（没有时区数据，或者时区名不认识）按本机时区算，并在这一场的记录里记一笔（`SUPPLY_RESET_ZONE_UNREADABLE`，
-  运行报告里看得到）。Windows 自己没有时区数据：python.org 的 Python 要 `python -m pip install tzdata`。
-  SoulRun 本身仍然没有运行时依赖；缺数据时 `soulrun --doctor` 会提醒。
+  运行报告里看得到）。若 `soulrun --doctor` 提示缺少 IANA 时区数据，在对应解释器中执行 `python -m pip install tzdata`。
+  这不是 SoulRun 的必装依赖。
 - **Windows 上的路径长度。** 一场运行会在 `soulrun_cache_dir` 里一层层建到约 130–150 个字符深：最深的是节点的块文件，名字里有节点名
   和 64 位指纹：程序的节点（AIAP Creator 的一场里是 146，场号到三位数时 148），程序的节点名都短时是引擎自己的 `Engine.execute-report`
   （每场都会写它的块文件，场号三位数时 130）。Windows 没打开长路径支持时，放运行的目录长到装不下它，引擎就会写失败；引擎的工具现在
@@ -875,7 +912,7 @@ AIXP Labs 开发并维护以下核心项目：
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. [www.soulrun.dev](https://www.soulrun.dev/)
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. [www.soulrun.dev](https://www.soulrun.dev/)
 
 <a id="values-philosophy"></a>
 

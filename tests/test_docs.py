@@ -216,7 +216,7 @@ def test_local_package_metadata_does_not_relabel_public_docs(tmp_path):
 
 
 def test_setting_a_version_keeps_each_files_line_endings(tmp_path):
-    """A Windows checkout (core.autocrlf, as on GitHub's Windows runners) has CRLF where the repository has LF.
+    """Simulate an older CRLF checkout, before the LF rules in .gitattributes.
     Setting a version changes the version only: setting the old one back gives back every byte, which
     tools/upgrade_engine.py --restore relies on."""
     repo = _repo_copy(tmp_path)
@@ -379,7 +379,15 @@ def test_current_changelog_keeps_bilingual_release_scope_and_legacy_anchors():
     text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     current, history = text.split('<a id="101---unreleased"></a>', 1)
     assert history.lstrip().startswith("## [1.0.1]")
+    heading = "## [1.0.3] - Released (2026-12-12)"
+    assert [line for line in current.splitlines() if line.startswith("## [1.0.3]")] == [heading]
+    revision = current.split(heading + "\n", 1)[1].split('<a id="102---unreleased">', 1)[0]
+    assert revision.count("- **EN**") == revision.count("- **中文**") == 3
+    assert "byte for byte" in revision and "LF 规范源" in revision and "逐字节核验" in revision
+    assert "Windows CPython" in revision and "PID" in revision and "进程号" in revision
+    assert "build digest" in revision and "构建摘要" in revision
     assert CHECK.anchors(ROOT / "CHANGELOG.md", {}) >= {
+        "103---released-2026-12-12", "103---unreleased",
         "102---released-2026-12-12", "102---unreleased", "101---unreleased",
     }
     release = current.split("## [1.0.2] - Released (2026-12-12)\n", 1)[1]
@@ -405,6 +413,10 @@ def test_current_changelog_keeps_bilingual_release_scope_and_legacy_anchors():
 
 
 def test_current_docs_agree_on_release_and_host_boundaries():
+    for name in ("README.md", "README_CN.md", "GUIDE.md", "docs/README.md", "CONTRIBUTING.md", "CONTRIBUTING_CN.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert text.count("CHANGELOG.md#103---released-2026-12-12") == (2 if name == "docs/README.md" else 1), name
+        assert "CHANGELOG.md#103---unreleased" not in text, name
     for name in ("README.md", "README_CN.md", "GUIDE.md", "docs/README.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "CHANGELOG.md#102---released-2026-12-12" in text, name
@@ -415,6 +427,34 @@ def test_current_docs_agree_on_release_and_host_boundaries():
     for name in ("README.md", "README_CN.md", "GUIDE.md", "src/soulrun/guide.txt"):
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "SOULRUN_MANAGED_CACHE_PARENT" in text and "response_persisted=False" in text, name
+
+
+def test_local_artifact_examples_select_exact_current_archives():
+    package, _ = CHECK.current_versions(ROOT)
+    version = CHECK.documented_package_version(package)
+    pair = f"release-dist/soulrun-{version}-py3-none-any.whl release-dist/soulrun-{version}.tar.gz"
+    for name in ("INSTALL.md", "CONTRIBUTING.md", "CONTRIBUTING_CN.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        commands = [line for line in text.splitlines() if line.startswith("python ")]
+        assert "python -m build --outdir release-dist" in commands, name
+        assert "python tools/check_dist.py " + pair in commands, name
+        assert "python -m twine check --strict " + pair in commands, name
+        uploads = [line for line in commands if line.startswith("python -m twine upload ")]
+        expected = [
+            "python -m twine upload --repository testpypi " + pair,
+            "python -m twine upload --repository-url https://upload.pypi.org/legacy/ " + pair,
+        ] if name == "INSTALL.md" else []
+        assert uploads == expected, name
+
+
+def test_guides_cover_build_checks_and_message_retention():
+    for name in ("README.md", "README_CN.md", "GUIDE.md", "SECURITY.md", "src/soulrun/guide.txt"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for marker in ("--verify-engine", "--engine-info", "installed_digest_now", "--keep-message-file"):
+            assert marker in text, (name, marker)
+    for name in ("README.md", "README_CN.md", "GUIDE.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "SOULRUN_CACHE_DIR_NOT_EMPTY" in text and "host.bind_bounded_map" in text, name
 
 
 def test_private_link_target_is_not_echoed_in_link_diagnostic(tmp_path):
