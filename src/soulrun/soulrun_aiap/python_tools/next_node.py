@@ -54,7 +54,7 @@ def _main(argv=None) -> int:
     ap.add_argument('--context-sha256', help='required with --read-report-context: digest from input_authority.report_context')
     reader.add_argument("--verify-evidence", action="store_true", help="alpha.22: verify the hash-chained _evidence.json ledger of the cache; read-only, never init/serve")
     reader.add_argument("--contract", metavar="ID", help="alpha.100: the full text of a contract or section (core, gate#declared, core.steps) as the replies send it; read-only, never init/serve")
-    ap.add_argument("--input-field", default="output", choices=("output", "vars", "user_summary", "user_messages", "source_support"))
+    ap.add_argument("--input-field", default="output", choices=("output", "vars", "user_summary", "user_messages", "source_support", "output_mapping_error"))
     ap.add_argument('--input-path', help='only with --read-input-ref: select an exact JSON subtree a.b[0] before paging; no extra files or authority')
     ap.add_argument("--no-deref", action="store_true", help="alpha.57: return output addresses ({\"@ref\": ...}) as stored instead of the content they name")
     ap.add_argument("--offset", type=int, default=0)
@@ -120,11 +120,18 @@ def _main(argv=None) -> int:
             print(json.dumps(reply, ensure_ascii=False, indent=2))
             return 0
         version_store=RunStore(args.cache_dir)
-        if version_store.exists():engine_core.program_guard.assert_run_version(version_store.read_index())
+        existing = version_store.read_index() if version_store.exists() else None
+        if existing is not None:
+            engine_core.program_guard.assert_run_version(existing)
         fence = stop_state.stop_fence(args.cache_dir)   # alpha.104 (doc 256 E3): a human-stopped run serves nothing
         if fence is not None:
             raise engine_core.EngineError("RUN_STOPPED_BY_HUMAN", fence["message"], field="cache_dir",
                                           expected="the human's next message (stop_decision.py in a judge turn)")
+        if existing is not None and existing['run_state'] in engine_core.TERMINAL_STATES:
+            reply = engine_core.serve(args.cache_dir, agent_ticket=args.agent_ticket,
+                                      abandon=args.dispatch_abandon, abandon_reason=args.reason)
+            reply_io.emit(json.dumps(reply_io.order(model_view.lean(reply)), ensure_ascii=False, indent=2))
+            return 0
         from lib import tool_faults
         if version_store.exists() and (version_store.cache_dir / tool_faults.FILE).exists() and not any((args.entry_path, args.registry_root, args.agent_dir,
                 args.user_message is not None, args.user_message_file, args.dispatch_abandon,

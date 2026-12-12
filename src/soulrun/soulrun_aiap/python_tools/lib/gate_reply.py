@@ -10,7 +10,8 @@ def entry_mode(answer: dict) -> str:
     if valid_wait(answer):
         return 'resume_waiting_conditions'
     return {'ANSWERED': 'resume', 'ROUTED': 'resume', 'WAITING_USER': 'resume_invalid_answer',
-            'TERMINATED': 'terminal', 'REJECTED_BY_USER': 'terminal'}.get(answer.get('status'), 'resume')
+            'TERMINATED': 'terminal', 'REJECTED_BY_USER': 'terminal',
+            'CONFIRM_TIMEOUT': 'terminal'}.get(answer.get('status'), 'resume')
 
 
 def context(answer: dict, question_id: str) -> dict:

@@ -59,6 +59,17 @@ def read_decision(cache_dir, stop_id, judge_id) -> dict | None:
     return _read_json(decision_path(cache_dir, stop_id, judge_id))
 
 
+def next_stop_number(life: dict) -> int:
+    """Allocate after the highest retained ID, even when the history has reached its cap."""
+    history = life.get(STOPS_KEY) or []
+    highest = len(history)
+    for record in (*history, life.get(STOP_KEY)):
+        stop_id = record.get("stop_id") if isinstance(record, dict) else None
+        if isinstance(stop_id, str) and STOP_ID_RE.fullmatch(stop_id):
+            highest = max(highest, int(stop_id[2:]))
+    return highest + 1
+
+
 def _resolved(life: dict) -> list[dict]:
     rows = []
     for r in life.get(STOPS_KEY) or []:

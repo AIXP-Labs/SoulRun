@@ -8,10 +8,10 @@ seed: aisop.dev
 executor: soulrun.dev
 axiom_0: Human_Sovereignty_and_Wellbeing
 governance_mode: NORMAL
-governance_hash: "fe447f5dc20483e7"
+governance_hash: "32ac88749226fb73"
 # Project Fields (8 required)
 name: soulrun_aiap
-version: "1.0.0"
+version: "1.0.3"
 pattern: A
 flow_format: "mermaid"
 summary: "AISOP program executor (v7 core): single node protocol next-node / node-commit, Python-held run state, Python-rendered public blocks, machine-detected human gates, audited resume. Runs AIAP and AISP programs without modifying them."
@@ -76,7 +76,7 @@ identity:
 
 ## Governance Declaration
 
-soulrun_aiap V1.0.0 is an AIAP V1.0.0 program (Pattern A) aligned with Axiom 0.
+soulrun_aiap V1.0.3 is an AIAP V1.0.0 program (Pattern A) aligned with Axiom 0.
 It is the executor (`executor: soulrun.dev`) for AIAP and AISP programs: it serves each
 program node to the model with its steps, input authority, permission pre-check and gate
 detection, and it holds all run state itself. Human gates declared by a program
@@ -122,7 +122,7 @@ CONTRIBUTING guide for development dependencies and test commands; development e
 and test suites are not shipped in the engine. The independent JSON Schema validator
 is test-only; runtime remains standard-library-only.
 
-## Current Recovery Policy (SoulRun V1.0.0 candidate)
+## Current Recovery Policy (SoulRun V1.0.3 candidate)
 
 `SOULBOT_RESUME_INTERRUPTED_RUNS` defaults to false. Only explicit true/1/yes/on enables automatic interrupted-run re-entry; false/0/no/off, absence, empty/invalid settings and policy-read failure never grant automatic authority. Existing user environment files are not rewritten.
 
@@ -132,7 +132,7 @@ Attempt receipts and present acceptance are separate facts. Reports disclose bot
 
 ## SoulRun Version Policy
 
-The product name is `soulrun_aiap`, homepage https://soulrun.dev. Public version remains **V1.0.0** (`1.0.0` in machine fields) before initial release. Candidate manifests identify tested bytes without changing the public version.
+The product name is `soulrun_aiap`, homepage https://soulrun.dev. The initial public engine remains **V1.0.0**. The engine version is **1.0.2** in all machine fields. The manifest identifies the exact tested bytes.
 
 [Apache License 2.0](https://github.com/AIXP-Labs/SoulRun/blob/main/LICENSE) - Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev
 

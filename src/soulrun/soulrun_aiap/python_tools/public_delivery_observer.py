@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lib.run_store import RunStore, RunStoreError, atomic_write_bytes, dumps, now_iso, sha256_bytes  # noqa: E402
+from lib.run_store import RunStore, RunStoreError, atomic_write_bytes, dumps, lifecycle_lock, now_iso, sha256_bytes  # noqa: E402
 from lib import engine_core, menu_history, dispatch_publication  # noqa: E402
 
 DELIVERY_FILE = "_delivery.json"
@@ -142,10 +142,11 @@ def observe_persisted_response(cache_dir: str | Path, public_text: str, thought_
     index = {}
     try:
         index = store.read_index()
-        engine_core.program_guard.assert_run_version(index)
+        engine_core.program_guard.assert_run_version(index, writable=True)
         run_state = index["run_state"]
-    except RunStoreError:
-        pass
+    except RunStoreError as exc:
+        if exc.code != 'INDEX_MISSING':
+            raise
     record = {
         "raw_observation_basis": "raw_model_text_before_reference_expansion",
         "observed_at": now_iso(),
@@ -166,16 +167,20 @@ def observe_persisted_response(cache_dir: str | Path, public_text: str, thought_
     record['reference_projection'] = _reference_projection(store, public_text or '', final, final_block, evidence)
     record["gate_delivery"] = _observe_gate_delivery(store, public_text or "") if run_state == "WAITING_USER" else None
     path = cache_dir / DELIVERY_FILE
-    try:
-        history = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(history, list):
-            history = []
-    except (OSError, ValueError):
-        history = []
     eligible = not (isinstance(thought_accounting, dict)
                     and thought_accounting.get('channel_source') == 'mixed_fallback_all_thought')
-    record['dispatch_publication'] = dispatch_publication.observation(store, index, public_text or '', history,
-                                                                   message_eligible=eligible)
-    history.append(record)
-    atomic_write_bytes(path, dumps(history).encode("utf-8"))
+    # Gate observation acquires its own run lock. After it finishes, serialize
+    # publication and the read/append of the delivery history under the same owner.
+    with lifecycle_lock(cache_dir):
+        index = store.read_index() if index or store.exists() else {}
+        try:
+            history = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(history, list):
+                history = []
+        except (OSError, ValueError):
+            history = []
+        record['dispatch_publication'] = dispatch_publication.observation(store, index, public_text or '', history,
+                                                                       message_eligible=eligible)
+        history.append(record)
+        atomic_write_bytes(path, dumps(history).encode("utf-8"))
     return record

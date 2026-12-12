@@ -90,6 +90,26 @@ def _repo_copy(tmp_path: Path) -> Path:
     return copy
 
 
+@pytest.mark.parametrize("mode", ["count", "digest", "missing", "duplicate"])
+def test_current_runtime_identity_is_required_in_each_readme(tmp_path, mode):
+    root = _repo_copy(tmp_path)
+    assert CHECK.runtime_manifest_findings(root) == []
+    path = root / "README_CN.md"
+    text = path.read_text(encoding="utf-8")
+    line = next(line for line in text.splitlines() if line.startswith("当前安装内核资源："))
+    if mode == "count":
+        replacement = line.replace("当前安装内核资源：", "当前安装内核资源：9")
+    elif mode == "digest":
+        replacement = line.split("`")[0] + "`" + "e" * 64 + "`。"
+    elif mode == "duplicate":
+        replacement = line + "\n" + line
+    else:
+        replacement = ""
+    path.write_text(text.replace(line, replacement), encoding="utf-8")
+    [finding] = CHECK.runtime_manifest_findings(root)
+    assert finding.kind == "engine-manifest" and finding.path == "README_CN.md"
+
+
 def _edit(path: Path, old: str, new: str) -> None:
     text = path.read_text(encoding="utf-8")
     assert text.count(old) >= 1, old
@@ -103,7 +123,7 @@ def test_the_readme_footers_are_checked(tmp_path):
     _edit(repo / "README.md", "inter-agent comms) | soulbot.dev |", "inter-agent comms) **(this project)** | soulbot.dev |")
     _edit(repo / "README_CN.md", "- **人非蝼蚁，人为道。**\n", "")
     package, _ = CHECK.current_versions(repo)
-    _edit(repo / "GOVERNANCE.md", f"SoulRun V{package}. www", "SoulRun V9.9.9. www")
+    _edit(repo / "GOVERNANCE.md", f"SoulRun V{CHECK.documented_package_version(package)}. www", "SoulRun V9.9.9. www")
     (repo / "GUIDE.md").write_text((repo / "GUIDE.md").read_text(encoding="utf-8") + "\nAlign Axiom 0: x\n", encoding="utf-8")
     (repo / "INSTALL.md").unlink()
     found = {(f.path, f.kind) for f in CHECK.footer_findings(repo)}
@@ -124,10 +144,11 @@ def test_set_version_changes_the_package_and_every_footer_and_nothing_else(tmp_p
     assert "src/soulrun/__init__.py" in changed and "README.md" in changed and "CHANGELOG.md" not in changed
     assert CHECK.version_findings(repo) == [] and CHECK.footer_findings(repo) == []
     readme = (repo / "README.md").read_text(encoding="utf-8")
-    assert "Version: SoulRun V1.2.4. <www.soulrun.dev>" in readme and "AIAP V1.0.0" not in readme.replace(before["README.md"], "")
+    assert f"Version: SoulRun V1.2.4. {CHECK.README_DOMAIN}" in readme
+    assert "AIAP V1.0.0" not in readme.replace(before["README.md"], "")
     for name, text in before.items():                    # only the version spots changed
         after = (repo / name).read_text(encoding="utf-8")
-        assert after.replace("1.2.4", package) == text, name
+        assert after.replace("1.2.4", CHECK.documented_package_version(package)) == text, name
     with pytest.raises(SystemExit):
         CHECK.set_version(repo, "not-a-version")
 
@@ -138,6 +159,19 @@ def test_every_version_spot_is_still_written_somewhere():
     texts = [path.read_text(encoding="utf-8") for path in CHECK.doc_files(ROOT)]
     for spot in CHECK.VERSION_SPOTS + CHECK.ENGINE_SPOTS:
         assert any(spot.search(text) for text in texts), spot.pattern
+
+
+@pytest.mark.parametrize("name", ["README.md", "README_CN.md"])
+def test_footer_uses_an_explicit_https_link_without_angle_brackets(name):
+    text = (ROOT / name).read_text(encoding="utf-8")
+    package, _ = CHECK.current_versions(ROOT)
+    version = CHECK.documented_package_version(package)
+    link = "[www.soulrun.dev](https://www.soulrun.dev/)"
+    assert CHECK.ALIGN.format(version=version, domain=link) in text.splitlines()
+    assert CHECK.readme_footer_findings(name, text, version) == []
+    for wrong in ("<www.soulrun.dev>", f"<{link}>", link.replace("https://", "http://")):
+        changed = text.replace(link, wrong, 1)
+        assert [f.kind for f in CHECK.readme_footer_findings(name, changed, version)] == ["footer"]
 
 
 def test_set_version_reaches_the_status_lines_and_the_guides(tmp_path):
@@ -156,16 +190,29 @@ def test_the_engine_version_is_checked_and_set_apart_from_the_package_version(tm
     manifest = repo / "src" / "soulrun" / "engine_manifest.json"
     _edit(manifest, f'"engine_version": "{engine}"', '"engine_version": "2.0.1"')
     behind = CHECK.version_findings(repo)
-    assert {f.path for f in behind} >= {"DEPENDENCIES.md", "DEPENDENCIES_CN.md", "GUIDE.md"}
+    engine_docs = {"CONTRIBUTING.md", "CONTRIBUTING_CN.md", "DEPENDENCIES.md", "DEPENDENCIES_CN.md", "GUIDE.md"}
+    assert engine_docs <= {f.path for f in behind}
     assert all("the engine is 2.0.1" in f.detail for f in behind)
     before = {p.relative_to(repo).as_posix(): p.read_text(encoding="utf-8") for p in CHECK.doc_files(repo)}
     changed = CHECK.set_engine_version(repo, "2.0.1")
-    assert "DEPENDENCIES.md" in changed and CHECK.version_findings(repo) == []
+    assert engine_docs <= set(changed) and CHECK.version_findings(repo) == []
     for name, text in before.items():                    # only the engine spots changed; the package version stays
         assert (repo / name).read_text(encoding="utf-8").replace("2.0.1", engine) == text, name
     assert CHECK.current_versions(repo)[0] == package
     with pytest.raises(SystemExit):
         CHECK.set_engine_version(repo, "../2.0.1")
+
+
+def test_local_package_metadata_does_not_relabel_public_docs(tmp_path):
+    repo = _repo_copy(tmp_path)
+    package, _ = CHECK.current_versions(repo)
+    base = CHECK.documented_package_version(package)
+    init = repo / "src" / "soulrun" / "__init__.py"
+    _edit(init, f'__version__ = "{package}"', f'__version__ = "{base}+candidate.7"')
+    assert CHECK.version_findings(repo) == [] and CHECK.footer_findings(repo) == []
+    _edit(repo / "GOVERNANCE.md", f"SoulRun V{base}. www", "SoulRun V9.9.9. www")
+    assert any(item.path == "GOVERNANCE.md" for item in CHECK.version_findings(repo))
+    assert any(item.path == "GOVERNANCE.md" for item in CHECK.footer_findings(repo))
 
 
 def test_setting_a_version_keeps_each_files_line_endings(tmp_path):
@@ -174,6 +221,8 @@ def test_setting_a_version_keeps_each_files_line_endings(tmp_path):
     tools/upgrade_engine.py --restore relies on."""
     repo = _repo_copy(tmp_path)
     package, engine = CHECK.current_versions(repo)
+    package = CHECK.documented_package_version(package)
+    CHECK.set_version(repo, package)
     files = [repo / "src" / "soulrun" / "__init__.py", *CHECK.doc_files(repo)]
     for path in files:
         path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
@@ -260,7 +309,7 @@ def test_the_readme_footer_is_the_ecosystems(ours, theirs, marker):
     mine = _footer((ROOT / ours).read_text(encoding="utf-8"), heading)
     soulbot = soulbot_side.readme_footer(theirs)
     package, _ = CHECK.current_versions(ROOT)
-    _assert_ecosystem_footer(mine, soulbot, marker, package)
+    _assert_ecosystem_footer(mine, soulbot, marker, CHECK.documented_package_version(package))
 
 
 def _assert_ecosystem_footer(mine: str, soulbot: str, marker: str, package: str) -> None:
@@ -268,7 +317,16 @@ def _assert_ecosystem_footer(mine: str, soulbot: str, marker: str, package: str)
     _assert_ecosystem_rows(mine, soulbot, marker)
     # Compare every byte of the shared notice; unrelated document sections stay in the raw fixture.
     tail = soulbot.split("\n---\n", 1)[1].replace("SoulBot.dev", "SoulRun.dev").replace("www.soulbot.dev", "www.soulrun.dev")
+    release = re.search(r"Version: SoulBot V([0-9]+\.[0-9]+\.[0-9]+)\. ", tail)
+    if release:
+        # SoulBot's packaged README uses its versioned URL for the same repository LICENSE.
+        license_url = f"https://github.com/AIXP-Labs/SoulBot/blob/v{release.group(1)}/LICENSE"
+        tail = tail.replace(f"]({license_url})", "](LICENSE)")
     tail = re.sub(r"Version: SoulBot V\S+?\. ", f"Version: SoulRun V{package}. ", tail)
+    # Only the README's project URL presentation differs; compare the rest verbatim.
+    legacy = CHECK.ALIGN.format(version=package, domain=f"<{CHECK.DOMAIN}>")
+    exact = CHECK.ALIGN.format(version=package, domain=CHECK.README_DOMAIN)
+    tail = tail.replace(legacy + "\n", exact + "\n", 1)
     assert mine.split("\n---\n", 1)[1] == tail
 
 
@@ -286,7 +344,7 @@ def test_the_policy_documents_have_soulbots_sections_and_footer(name):
     package, _ = CHECK.current_versions(ROOT)
     theirs = soulbot_side.policy_document(name)
     mine = (ROOT / name).read_text(encoding="utf-8")
-    _assert_ecosystem_policy(name, mine, theirs, package)
+    _assert_ecosystem_policy(name, mine, theirs, CHECK.documented_package_version(package))
 
 
 def _assert_ecosystem_policy(name: str, mine: str, theirs: dict, package: str) -> None:
@@ -312,4 +370,95 @@ def test_an_email_address_in_a_document_is_found_and_soulruns_own_is_not(tmp_pat
     page = tmp_path / "page.md"
     address = "someone" + "@" + "mail.example.org"                      # put together here: this file holds none
     page.write_text(f"# Page\n\nWrite to {address}, or to noreply@soulrun.dev.\n", encoding="utf-8")
-    assert [(f.kind, f.detail) for f in CHECK.scan_file(page, tmp_path)] == [("email", f"an e-mail address: {address}")]
+    assert [(f.line, f.kind, f.detail) for f in CHECK.scan_file(page, tmp_path)] == [
+        (3, "email", "unapproved e-mail address")
+    ]
+
+
+def test_current_changelog_keeps_bilingual_release_scope_and_legacy_anchors():
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    current, history = text.split('<a id="101---unreleased"></a>', 1)
+    assert history.lstrip().startswith("## [1.0.1]")
+    assert CHECK.anchors(ROOT / "CHANGELOG.md", {}) >= {
+        "102---released-2026-12-12", "102---unreleased", "101---unreleased",
+    }
+    release = current.split("## [1.0.2] - Released (2026-12-12)\n", 1)[1]
+    sections = dict(re.findall(r"^### ([^\n]+)\n(.*?)(?=^### |\Z)", release, re.M | re.S))
+    assert list(sections) == [
+        "Upgrade and compatibility / 升级与兼容性",
+        "Execution and recovery / 执行与恢复",
+        "Host interfaces / 宿主接口",
+        "Documentation and privacy / 文档与隐私",
+        "Verification and limits / 验收与限制",
+    ]
+    for section in sections.values():
+        pair = re.findall(r"^- \*\*(EN|中文)\*\*", section, re.M)
+        assert pair and len(pair) % 2 == 0 and pair == ["EN", "中文"] * (len(pair) // 2)
+    upgrade = sections["Upgrade and compatibility / 升级与兼容性"]
+    for term in ("ENGINE_BUILD_MISMATCH", "endable=False", "SOULRUN_MANAGED_CACHE_PARENT"):
+        assert upgrade.count(term) == 2
+    assert "neither resumes nor ends" in upgrade and "不接续也不结束" in upgrade
+    limits = sections["Verification and limits / 验收与限制"]
+    for term in ("TestPyPI", "E3", "E4", "S1"):
+        assert limits.count(term) >= 2
+    assert "not evidence of hosted CI" in limits and "不证明远端 CI" in limits
+
+
+def test_current_docs_agree_on_release_and_host_boundaries():
+    for name in ("README.md", "README_CN.md", "GUIDE.md", "docs/README.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "CHANGELOG.md#102---released-2026-12-12" in text, name
+        assert "CHANGELOG.md#102---unreleased" not in text, name
+    for name in ("CONTRIBUTING.md", "CONTRIBUTING_CN.md", "DEPENDENCIES.md", "DEPENDENCIES_CN.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "-n 3 --dist=load --maxschedchunk=4" in text and "SOULRUN_TEST_INSTALLED=1" in text, name
+    for name in ("README.md", "README_CN.md", "GUIDE.md", "src/soulrun/guide.txt"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "SOULRUN_MANAGED_CACHE_PARENT" in text and "response_persisted=False" in text, name
+
+
+def test_private_link_target_is_not_echoed_in_link_diagnostic(tmp_path):
+    page = tmp_path / "page.md"
+    address = "someone" + "@" + "mail.example.org"
+    page.write_text(f"# Page\n\n[Example]({address}.md)\n", encoding="utf-8")
+    found = CHECK.scan_file(page, tmp_path)
+    assert {f.kind for f in found} == {"link", "email"}
+    assert all(address not in str(f) for f in found)
+
+
+def test_private_evidence_is_not_a_public_document(tmp_path):
+    public = tmp_path / "docs" / "README.md"
+    private = tmp_path / "docs" / ".private-evidence" / "run.md"
+    private.parent.mkdir(parents=True)
+    public.write_text("# Public example\n", encoding="utf-8")
+    private.write_text("# Private synthetic fixture\n", encoding="utf-8")
+    assert CHECK.doc_files(tmp_path) == [public]
+
+
+def test_private_markdown_and_links_do_not_open_local_documents(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    public = root / "README.md"
+    private = [
+        ".codex/notes.md", "soulrun-message-demo/answer.md", ".kube/notes.md", ".azure/notes.md",
+        ".venv-tools/help.md", "docs/example.private.md", "../outside.md",
+    ]
+    for name in private:
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("# Local\n", encoding="utf-8")
+    public.write_text("\n\n".join(f"[test]({name}#local)" for name in private), encoding="utf-8")
+    assert CHECK.doc_files(root) == [public]
+    monkeypatch.setattr(CHECK, "anchors", lambda *_: pytest.fail("private target opened"))
+    found = CHECK.scan_file(public, root)
+    assert len(found) == len(private)
+    assert all(f.kind == "link" and "outside.md" not in str(f) for f in found)
+
+
+def test_local_privacy_words_are_not_echoed_by_document_checks(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOULRUN_PRIVACY_WORDS", "synthetic-host")
+    page = tmp_path / "page.md"
+    page.write_text("Build: SYNTHETIC-HOST\n", encoding="utf-8")
+    findings = CHECK.scan_file(page, tmp_path)
+    assert [f.kind for f in findings] == ["local-id"]
+    assert "synthetic-host" not in str(findings).casefold()

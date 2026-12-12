@@ -7,8 +7,8 @@
 
 英文版见 [DEPENDENCIES.md](DEPENDENCIES.md)。
 
-本次1.0.1审查不改任何依赖约束。当前候选的结果、跳过与条件继承见[本地验收范围](README_CN.md#soulrun-101-本地验收范围)，
-不能外推为另一份解析环境合格。下文带日期的上游审查不是本轮新的完整传递依赖审计。
+1.0.2 版本更新保留既有依赖约束，只在 `dev` 中新增 `pytest-xdist`。当前构建的适用范围见[本地验收范围](README_CN.md#soulrun-102-本地验收范围)。
+下方带日期的结果对应当时的输入。
 
 ## 1. 版本政策
 
@@ -19,6 +19,8 @@
 - 所有版本范围只写在 `pyproject.toml`，Dependabot 只在这一处更新 Python 依赖的版本范围（它还会更新工作流里 Actions 的固定版本，
   见第 6 节）。CI 经 `tools/extra_requirements.py` 从这里装发布工具；测试工具作为 `dev` 额外依赖装：测试任务装源码树的，package
   任务装构建出来的 wheel 的。工作流和 INSTALL.md、贡献指南、本文档里的安装命令都不自己写版本范围，有一项测试在查。
+- Windows 的两类 CI 任务都用三个 `pytest-xdist` worker 跑同一套完整测试；Ubuntu 仍串行。两端打包任务给构建、安装和全量测试共 45 分钟；
+  源码任务的 40 分钟及单项测试超时不变。
 - 引擎按内容固定，而不是按包版本：`src/soulrun/engine_manifest.json` 记着它的版本和每个文件的 SHA-256。
 - GitHub Actions 固定到不可变的 commit SHA，注释里保留发布标签便于审计。已独立核对上游标签与提交；别的项目 CI 不能证明 SoulRun 合格。
 - 依赖表记录的是声明的兼容下限，不是锁文件。需要确切证据时，用 `python -m pip list --format=freeze` 记录具体环境。
@@ -27,8 +29,8 @@
 
 | 范围 | 支持区间 | 本机实际核验过的版本 |
 |---|---|---|
-| SoulRun 的 Python | `requires-python = ">=3.11"` 声明最低版本，不是上界 | 11月12日冻结1.0.1候选：Windows和Ubuntu分别实跑3.11–3.15源码套件及两平台3.12冷安装；跳过与后续工具变化分别按准确输入收账 |
-| CI 矩阵 | 测试：Ubuntu 和 Windows × 3.11、3.12、3.13、3.14、3.15；构建安装包并对装好的 wheel 跑测试：Ubuntu 和 Windows × 3.12 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml)配置12项；准确1.0.1发布提交仍需自己的远端结果，本地检查和旧1.0.0 CI不能代替 |
+| SoulRun 的 Python | `requires-python = ">=3.11"` 声明最低版本，不是上界 | 1.0.2：Windows 和 Ubuntu 跑 3.11–3.15 源码套件、3.12 wheel 安装态。Python 3.16.0a2 只做了单独的本地兼容性补测，不属于正式 CI 矩阵，也不证明完整开发工具链可用。 |
+| CI 矩阵 | 测试：Ubuntu 和 Windows × 3.11、3.12、3.13、3.14、3.15；构建安装包并对装好的 wheel 跑测试：Ubuntu 和 Windows × 3.12 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml)配置12项；准确 1.0.2 发布提交需要自己的远端结果，本地检查和旧1.0.0 CI不能代替 |
 | 模型的命令行找到的 `python`（入口路径形式下的每个引擎工具；不管哪种形式，子代理的引擎工具和程序自己写成 `python ...` 的工具） | 兼容的 Python；满足 SoulRun 声明的最低版本及业务程序额外要求 | 由 `soulrun --doctor` 报出；找不到时，不管哪种形式都报 `FAIL`；找到解释器不等于业务程序已合格 |
 
 以下保留为**11月11日历史**，不是最新1.0.1实测。对摘要`9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`，
@@ -46,12 +48,13 @@ Windows3.12.9为912通过/3跳过/总915。Windows3.11–3.15 SDK和冷安装按
 
 ### 开发与发布
 
-| 额外依赖组 | 包 | 约束 | 已记录工具版本（2026-11-11 审查） |
+| 额外依赖组 | 包 | 约束 | 已记录工具版本（除注明外均为 2026-11-11） |
 |---|---|---|---|
 | `dev` | coverage[toml] | `>=7.15.2,<8` | 7.17.2（Windows QA） |
 | `dev` | mypy | `>=1.19.1,<2` | 1.20.2（Windows QA） |
 | `dev` | pytest | `>=9.1.1,<10` | 9.2.0（Windows QA） |
 | `dev` | pytest-timeout | `>=2.4.0,<3` | 2.4.0 |
+| `dev` | pytest-xdist | `>=3.8.0,<4` | 3.8.0（Windows CI 修复） |
 | `dev` | ruff | `>=0.16.0,<0.17` | 0.16.10 |
 | `dev` | tzdata | `>=2024.1` | 2026.6（Windows QA） |
 | `release` | build | `>=1.5.0,<2` | 1.5.0（上一冻结制品的构建环境） |
@@ -76,7 +79,7 @@ python -m pip check
 
 | 项 | 值 |
 |---|---|
-| 引擎 | SoulRun 引擎 `1.0.0`（`soulrun.ENGINE_VERSION`） |
+| 引擎 | SoulRun 引擎 `1.0.3`（`soulrun.ENGINE_VERSION`） |
 | 位置 | `src/soulrun/soulrun_aiap/`：只有运行要用的文件，全部随包安装 |
 | 记录 | `src/soulrun/engine_manifest.json`：版本、来源形式（`canonical` 或 `legacy-clean`）、每个文件的 SHA-256 和整份列表的总摘要 |
 | 指纹 | `soulrun --engine-info`：清单记下的 `installed_digest`，和从文件本身算出来的 `installed_digest_now` |
@@ -133,14 +136,13 @@ python -m pip install -e ".[release]"     # CI 经 tools/extra_requirements.py �
 python -m build
 python tools/check_dist.py                # 检查 dist/ 里每个 soulrun-* 文件
 python -m twine check --strict dist/*
-python -m venv <干净环境>
-<干净环境>/bin/python -m pip install "dist/soulrun-<version>-py3-none-any.whl[dev]"
-<干净环境>/bin/soulrun --version
-<干净环境>/bin/soulrun --verify-engine
-SOULRUN_TEST_INSTALLED=1 <干净环境>/bin/python -m pytest -rs
 ```
 
-Windows 上把 `bin/` 换成 `Scripts\`。正式发布时构建到一个新的空目录，按名字检查那两个文件（`twine check --strict`），记下它们的
+然后在**新环境**中用 `SOULRUN_TEST_INSTALLED=1` 验证 wheel。见 [Bash 命令](CONTRIBUTING_CN.md)或
+[安装指南](INSTALL.md)第七节的 PowerShell 示例。上面的构建命令生成的 wheel 在 `dist/`。
+Windows 两套测试都加 `-n 3 --dist=load --maxschedchunk=4`，Ubuntu 串行运行。
+
+正式发布时构建到一个新的空目录，按名字检查那两个文件（`twine check --strict`），记下它们的
 大小和 SHA-256，只上传这两个文件，不用通配符：见 [INSTALL.md](INSTALL.md) 第七至九节。上传到 TestPyPI 和 PyPI 由维护者亲手做。
 
 ## 8. 升级检查清单

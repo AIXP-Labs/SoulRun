@@ -20,7 +20,7 @@ import unicodedata
 from pathlib import Path
 
 from . import engine_core, hsaw_gate, render, stop_state, menu_history, gate_reply
-from .run_store import RunStore, RunStoreError, atomic_write_bytes, dumps, now_iso
+from .run_store import RunStore, RunStoreError, atomic_write_bytes, dumps, lifecycle_lock, now_iso
 
 STOP_EXECUTOR_MAY_START_NEW_TASK = False   # final_plan Q2 乙: the executor never starts a new task by itself - it recommends it through `ask`
 STOP_CONTEXT_LIMIT = 1500                  # final_plan §3.2: the judge context the host puts in the prompt (archived, sha256 in the prompt)
@@ -162,7 +162,6 @@ def read_lifecycle(cache_dir) -> dict:
 
 def write_lifecycle(cache_dir, **fields) -> dict:
     """Identical in effect to prepare_cache._write_lifecycle: read-modify-write with an atomic replace; a None value is written as null."""
-    from .run_store import lifecycle_lock
     with lifecycle_lock(cache_dir):
         data = read_lifecycle(cache_dir)
         data.update(fields)
@@ -407,9 +406,9 @@ def note_host_index_write(cache_dir) -> dict | None:
 
 def mark_stop(cache_dir: str | Path, host_run_id: str, error_code: str = "RUN_CANCELLED", phase: str = "request",
               *, session_id: str | None = None) -> dict:
-    """final_plan §2.1 S1-S9: record the human's Stop. Never takes the engine lock, reads the index as plain JSON, writes only the
-    lifecycle; a terminal run is never rewritten (skipped). A second Stop from the same host run is ALREADY_STOPPED; from another host run
-    RESTOPPED (S7: a pending judge is void, a GATED question stays)."""
+    """Record the human's Stop, serializing lifecycle changes with concurrent Stop callbacks and executor decisions.
+    Only an active owned run can be changed. Duplicate callbacks for the same open stop are idempotent and an
+    accepted decision is merged before handling a subsequent Stop."""
     cache_dir = Path(cache_dir)
     out = {"action": "skipped", "reason": None, "run_state": None, "cache_dir": str(cache_dir), "stop_id": None}
     index = stop_state.read_index_plain(cache_dir)
@@ -424,13 +423,42 @@ def mark_stop(cache_dir: str | Path, host_run_id: str, error_code: str = "RUN_CA
         mismatch = _identity_mismatch(index, life, session_id)
         if mismatch is not None:
             return dict(out, action="identity_mismatch", reason=mismatch)
+    # An observed duplicate or a handover is read-only. Check the effective stop
+    # here so the synchronous host cancellation callback need not wait for a lock.
+    stopped = _already_stopped(_merge_stop_files(cache_dir, life).get("stop"), host_run_id, out)
+    if stopped is not None:
+        return stopped
+    with lifecycle_lock(cache_dir):
+        return _mark_stop_locked(cache_dir, host_run_id, error_code, phase, session_id, out)
+
+
+def _already_stopped(stop, host_run_id, out) -> dict | None:
+    if _is_open(stop) and (host_run_id in (stop.get("host_run_ids") or []) or stop.get("state") == "HANDOVER"):
+        return dict(out, action="ALREADY_STOPPED", stop_id=stop.get("stop_id"), state=stop.get("state"),
+                    restops=int(stop.get("restops") or 0))
+    return None
+
+
+def _mark_stop_locked(cache_dir, host_run_id, error_code, phase, session_id, out) -> dict:
+    index = stop_state.read_index_plain(cache_dir)
+    if index is None:
+        return dict(out, reason="index unreadable")
+    out["run_state"] = index.get("run_state")
+    if index.get("run_state") not in ("RUNNING", "WAITING_USER"):
+        return dict(out, reason="run already terminal")
+    life = read_lifecycle(cache_dir)
+    if session_id is not None:
+        mismatch = _identity_mismatch(index, life, session_id)
+        if mismatch is not None:
+            return dict(out, action="identity_mismatch", reason=mismatch)
     life = _merge_stop_files(cache_dir, life)
     now = now_iso()
     stop = life.get("stop")
+    stopped = _already_stopped(stop, host_run_id, out)
+    if stopped is not None:
+        return stopped
     if _is_open(stop):
         out["stop_id"] = stop.get("stop_id")
-        if host_run_id in (stop.get("host_run_ids") or []) or stop.get("state") == "HANDOVER":
-            return dict(out, action="ALREADY_STOPPED", state=stop.get("state"), restops=int(stop.get("restops") or 0))
         stop["restops"] = int(stop.get("restops") or 0) + 1
         stop["restop_at"] = now
         stop["host_run_ids"] = list(stop.get("host_run_ids") or []) + [host_run_id]
@@ -445,7 +473,7 @@ def mark_stop(cache_dir: str | Path, host_run_id: str, error_code: str = "RUN_CA
     gate = index.get("gate") if isinstance(index.get("gate"), dict) else {}
     waiting = gate.get("state") == "WAITING_USER"
     current = index.get("current") if isinstance(index.get("current"), dict) else {}
-    record = {"stop_id": f"s-{len(life.get('stops') or []) + 1}", "state": "OPEN", "requested_at": now, "requested_by": "host", "phase": phase,
+    record = {"stop_id": f"s-{stop_state.next_stop_number(life)}", "state": "OPEN", "requested_at": now, "requested_by": "host", "phase": phase,
               "host_run_ids": [host_run_id], "error_code": error_code, "run_state_at_stop": index["run_state"],
               "node": current.get("name"), "visit": current.get("visit"),
               "gate_question_id": gate.get("question_id") if waiting else None,
@@ -495,7 +523,6 @@ def mark_stop_menu_delivered(cache_dir: str | Path, stop_id: str, *, question_id
     """final_plan §3.3 送达记录 (doc 256 H1): the host's after-agent callback saw the menu reference in the reply. The merge is needed
     because the CLI's `ask` is still only in the decision file when the callback runs."""
     cache_dir = Path(cache_dir)
-    from .run_store import lifecycle_lock
     with lifecycle_lock(cache_dir):
         return _mark_stop_menu_delivered(cache_dir, stop_id, question_id=question_id, event_id=event_id,
             session_id=session_id, trace_id=trace_id)
@@ -672,7 +699,8 @@ def _step_position(index: dict) -> tuple[int, int]:
 def render_stop_menu(cache_dir, index: dict, gate: dict, hint: str | None = None) -> Path:
     """The stop question as a robot menu block (render.menu_block, the fixed last line kept - final_plan Q13) under _public/menu.stop-N.txt."""
     text = render.menu_block({k: gate.get(k) for k in _MENU_KEYS}, hint=hint, user_language=index.get("user_language"))
-    return RunStore(cache_dir).write_public(f"menu.{gate['question_id']}.txt", text)
+    with lifecycle_lock(cache_dir):
+        return RunStore(cache_dir).write_public(f"menu.{gate['question_id']}.txt", text)
 
 
 def _question_ctx(cache_dir: Path, life: dict, host: dict, host_turn_id, *, public_note: str | None, opened_by: str,
@@ -742,8 +770,9 @@ _ACCEPTED_ONLY_KEYS = ("gate", "public_block_ref", "public_note", "wait")   # do
 
 
 def _archive_attempt(cache_dir: Path, stop_id: str, judge_id: str, dec: dict, attempt: dict) -> None:
-    dec.setdefault("attempts", []).append(attempt)
-    atomic_write_bytes(stop_state.decision_path(cache_dir, stop_id, judge_id), dumps(dec).encode("utf-8"))
+    with lifecycle_lock(cache_dir):
+        dec.setdefault("attempts", []).append(attempt)
+        atomic_write_bytes(stop_state.decision_path(cache_dir, stop_id, judge_id), dumps(dec).encode("utf-8"))
 
 
 def _accepted_attempt(accepted: dict) -> dict:
@@ -758,10 +787,21 @@ def decide_stop(cache_dir, stop_id: str, judge_id: str, decision: str, *, recomm
     if not (isinstance(stop_id, str) and stop_state.STOP_ID_RE.match(stop_id) and isinstance(judge_id, str) and stop_state.JUDGE_ID_RE.match(judge_id)):
         return {"status": "REJECTED", "code": "STOP_NOT_PENDING", "stop_id": stop_id, "judge_id": judge_id, "current": None,
                 "message": "stop_id must look like s-N and judge_id like jK"}
+    store = RunStore(cache_dir)
+    # Refuse missing or foreign runs before a lock could create anything.
+    engine_core.program_guard.assert_run_version(store.read_index(), writable=True)
+    # Another executor may have decided this pending judge before we obtained the run lock.
+    # Check the pending judge and archive under that same lock as the menu or index effect.
+    with lifecycle_lock(cache_dir):
+        return _decide_stop_locked(store, stop_id, judge_id, decision, recommendation=recommendation,
+                                   explanation=explanation, advice=advice, reason=reason)
+
+
+def _decide_stop_locked(store: RunStore, stop_id: str, judge_id: str, decision: str, *, recommendation, explanation, advice, reason) -> dict:
+    cache_dir = store.cache_dir
+    index = store.read_index()
     status = stop_state.stop_status(cache_dir)
     life = read_lifecycle(cache_dir)
-    index = stop_state.read_index_plain(cache_dir)
-    engine_core.program_guard.assert_run_version(index)
     stop = life.get("stop") if isinstance(life.get("stop"), dict) else {}
     current = {"stop_id": status["stop_id"], "state": status["recorded_state"], "judge_id": status["judge_id"]}
     dec = stop_state.read_decision(cache_dir, stop_id, judge_id) or {"stop_id": stop_id, "judge_id": judge_id, "cache": cache_dir.name,

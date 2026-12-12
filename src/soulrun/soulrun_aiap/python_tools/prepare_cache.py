@@ -272,19 +272,63 @@ def _write_lifecycle(cache_dir: Path, **fields) -> dict:
         return data
 
 
+def _eviction_candidate(store: RunStore) -> bool:
+    # An absent index can only qualify through a completed non-engine lifecycle record.
+    # A present but unreadable index is not evidence that a run finished.
+    try:
+        info = store.index_path.lstat()
+    except FileNotFoundError:
+        try:
+            info = (store.cache_dir / HOST_LIFECYCLE).lstat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        lifecycle = _read_lifecycle(store.cache_dir)
+        if not isinstance(lifecycle, dict) or lifecycle.get("engine_run") is not False:
+            return False
+        error = lifecycle.get("init_error")
+        return lifecycle.get("channel") == "heartbeat" or (isinstance(error, dict) and bool(error.get("code")))
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    try:
+        return store.read_index().get("run_state") in engine_core.TERMINAL_STATES
+    except (RunStoreError, OSError, ValueError):
+        return False
+
+
 def cleanup_cache(root: Path, keep: int | None = None) -> list[str]:
-    """Evict the oldest numbered caches beyond `keep`; never a RUNNING / WAITING_USER run (doc 423 §4.4 incident)."""
-    keep = keep or _cache_num()
-    dirs = _numbered_dirs(root)
+    """Evict provably finished numbered caches. Unreadable runs survive capacity pressure."""
+    try:
+        resolved = root.resolve(strict=True)
+        if resolved != root.absolute() or not resolved.is_dir():
+            return []
+        root = resolved
+        dirs = _numbered_dirs(root)
+    except (OSError, RuntimeError):
+        return []
     removed: list[str] = []
-    excess = len(dirs) - keep
+    excess = len(dirs) - (keep or _cache_num())
     for path in dirs:
         if excess <= 0:
             break
-        index = _read_index(path)
-        if index and index.get("run_state") in PROTECTED_STATES:
+        try:
+            info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or path.resolve(strict=True) != root / path.name):
+                continue
+            store = RunStore(path)
+            if not _eviction_candidate(store):
+                continue
+            with store.inspection_lock():
+                if path.resolve(strict=True) != root / path.name or not _eviction_candidate(store):
+                    continue
+                shutil.rmtree(path)
+        except (RunStoreError, OSError):
             continue
-        shutil.rmtree(path, ignore_errors=True)
         removed.append(path.name)
         excess -= 1
     return removed
@@ -490,12 +534,12 @@ def _cut_off_stop_id(cache_dir: Path, *, undecided=None):
     (SoulRun's _waits_at_a_cut_off_stop, prepare_execution_context's RUNNING branch), never routed by the RUNNING rules. A
     lock its live holder keeps past the wait means the run is being worked on now: None, as before. Default: as before."""
     from lib import dispatch_budget  # noqa: PLC0415
-    from lib.run_store import LockTimeout, lock_holder_alive  # noqa: PLC0415
+    from lib.run_store import LockTimeout, lifecycle_lock, lock_holder_alive  # noqa: PLC0415
     store = None
     for attempt in (1, 2):
         try:
             store = RunStore(cache_dir)
-            with store.lock():
+            with lifecycle_lock(cache_dir):
                 index = store.read_index()
                 found = dispatch_budget.unindexed_stop(store, index) if undecided is None else _recognised(store, index)
         except LockTimeout:

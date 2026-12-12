@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -56,15 +58,17 @@ jobs:
 
       # -rs lists every skipped test with its reason. Without SoulBot beside the repository, SoulBot's side of the
       # comparisons comes from tests/soulbot_samples.json; only the checks that need SoulBot's files themselves skip.
+      # Windows needs bounded parallelism to finish the same suite within the job budget.
       - name: SoulRun tests
-        run: python -m pytest -rs
+        run: python -m pytest -rs ${{ runner.os == 'Windows' && '-n 3 --dist=load --maxschedchunk=4' || '' }}
 
   # Build the packages, check what is in them, and run the tests against the installed wheel.
   # Nothing is uploaded anywhere: publishing is done by a maintainer, by hand.
   package:
     name: package · ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # Allow time for the full installed suite, build and cold installation on either runner.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +79,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -105,4 +111,4 @@ jobs:
       - name: SoulRun tests, against the installed copy
         env:
           SOULRUN_TEST_INSTALLED: "1"
-        run: python -m pytest -rs
+        run: python -m pytest -rs ${{ runner.os == 'Windows' && '-n 3 --dist=load --maxschedchunk=4' || '' }}

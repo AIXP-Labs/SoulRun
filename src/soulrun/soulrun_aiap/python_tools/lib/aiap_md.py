@@ -62,6 +62,11 @@ HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.\-]*)\s*:(?:\s+(.*))?$")
 
 
+_INTEGRITY_PATH_KEY_RE = re.compile(
+    r"^([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+)\s*:(?:\s+(.*))?$"
+)
+
+
 def _strip_comment(line: str) -> str:
     out, quote = [], None
     for i, ch in enumerate(line):
@@ -106,7 +111,10 @@ def _split_inline(s: str) -> list[str]:
     return [p for p in parts if p != ""]
 
 
-def _parse_scalar(s: str, lineno: int):
+_SECURITY_FIELDS = {"permissions", "trust_level", "runtime"}
+
+
+def _parse_scalar(s: str, lineno: int, *, unique=False):
     s = s.strip()
     if s == "":
         return None
@@ -115,14 +123,17 @@ def _parse_scalar(s: str, lineno: int):
     if s[0] == "'" and s[-1] == "'" and len(s) >= 2:
         return s[1:-1].replace("''", "'")
     if s[0] == "[" and s[-1] == "]":
-        return [_parse_scalar(p, lineno) for p in _split_inline(s[1:-1])]
+        return [_parse_scalar(p, lineno, unique=unique) for p in _split_inline(s[1:-1])]
     if s[0] == "{" and s[-1] == "}":
         result = {}
         for pair in _split_inline(s[1:-1]):
             key, sep, value = pair.partition(":")
             if not sep:
                 raise FrontmatterError(f"line {lineno}: bad inline mapping entry {pair!r}")
-            result[key.strip().strip("'\"")] = _parse_scalar(value, lineno)
+            key = key.strip().strip("'\"")
+            if unique and key in result:
+                raise FrontmatterError(f"line {lineno}: duplicate security metadata key")
+            result[key] = _parse_scalar(value, lineno, unique=unique)
         return result
     low = s.lower()
     if low in ("true", "yes"):
@@ -138,29 +149,35 @@ def _parse_scalar(s: str, lineno: int):
     return s
 
 
-def _parse_block(items, i, indent):
+def _parse_block(items, i, indent, *, integrity_paths=False, security=False, unique=False):
     if items[i][1].startswith("- ") or items[i][1] == "-":
         return _parse_list(items, i, indent)
-    return _parse_map(items, i, indent)
+    return _parse_map(items, i, indent, integrity_paths=integrity_paths, security=security, unique=unique)
 
 
-def _parse_map(items, i, indent):
+def _parse_map(items, i, indent, *, integrity_paths=False, security=False, unique=False):
     result = {}
     while i < len(items) and items[i][0] == indent and not (items[i][1].startswith("- ") or items[i][1] == "-"):
         _, text, lineno = items[i]
         m = _KEY_RE.match(text)
+        if not m and integrity_paths:
+            m = _INTEGRITY_PATH_KEY_RE.match(text)
         if not m:
             raise FrontmatterError(f"line {lineno}: cannot parse mapping entry {text!r}")
         key, rest = m.group(1), (m.group(2) or "").strip()
+        strict_value = unique or security and indent == 0 and key in _SECURITY_FIELDS
+        if strict_value and key in result:
+            raise FrontmatterError(f"line {lineno}: duplicate security metadata key")
         i += 1
         if rest == "":
             if i < len(items) and (items[i][0] > indent or
                                    (items[i][0] == indent and (items[i][1].startswith("- ") or items[i][1] == "-"))):
-                value, i = _parse_block(items, i, items[i][0])
+                value, i = _parse_block(items, i, items[i][0], integrity_paths=indent == 0 and key == "integrity",
+                                        unique=strict_value)
             else:
                 value = None
         else:
-            value = _parse_scalar(rest, lineno)
+            value = _parse_scalar(rest, lineno, unique=strict_value)
         result[key] = value
     if i < len(items) and items[i][0] > indent:
         raise FrontmatterError(f"line {items[i][2]}: unexpected indentation")
@@ -193,7 +210,7 @@ def _parse_list(items, i, indent):
     return result, i
 
 
-def parse_yaml_subset(text: str) -> dict:
+def parse_yaml_subset(text: str, *, security=False) -> dict:
     items = []
     for n, raw in enumerate(text.splitlines(), 1):
         line = _strip_comment(raw.replace("\t", "    "))
@@ -205,13 +222,13 @@ def parse_yaml_subset(text: str) -> dict:
         return {}
     if items[0][0] != 0:
         raise FrontmatterError(f"line {items[0][2]}: frontmatter must start at column 0")
-    value, i = _parse_map(items, 0, 0)
+    value, i = _parse_map(items, 0, 0, security=security)
     if i != len(items):
         raise FrontmatterError(f"line {items[i][2]}: unexpected content {items[i][1]!r}")
     return value
 
 
-def parse_frontmatter(text: str) -> tuple[dict, str]:
+def parse_frontmatter(text: str, *, security=False) -> tuple[dict, str]:
     """Split an AIAP.md into (frontmatter dict, markdown body)."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -219,7 +236,7 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
     end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
     if end is None:
         raise FrontmatterError("missing closing --- line")
-    return parse_yaml_subset("\n".join(lines[1:end])), "\n".join(lines[end + 1:])
+    return parse_yaml_subset("\n".join(lines[1:end]), security=security), "\n".join(lines[end + 1:])
 
 
 def load_aiap_md(path: str | Path) -> tuple[dict, str]:

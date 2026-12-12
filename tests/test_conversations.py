@@ -84,20 +84,31 @@ def test_engine_today_without_any_session_id_the_engine_cannot_find_the_previous
 
 # ---- how often one call reads the conversation's latest run (docs/05SoulRun 87, #23) --------------------------------
 
-def _count_soulruns_own_reads(monkeypatch) -> tuple[list[str], list[str]]:
-    """Every run index SoulRun reads, and every lookup of a conversation's latest run - SoulRun's own, not the engine's
-    while it prepares the run (prepare_execution_context reads the runs itself)."""
+def _count_soulruns_own_reads(monkeypatch) -> tuple[list[str], list[str], list[list[str]]]:
+    """Record SoulRun's index reads and latest-run lookups outside engine preparation, grouping delivery checks separately."""
     from pathlib import Path
 
-    from soulrun import _engine
+    from soulrun import _engine, _records
     prepare = _engine.load("prepare_cache")
     reads, lookups, inside = [], [], []
+    delivery_reads, active_delivery_checks = [], []
     real_read, real_latest, real_prepare = prepare._read_index, prepare.latest_cache_for_session, prepare.prepare_execution_context
+    real_delivery_check = _records.delivery_run_for_write
 
     def read(cache_dir):
         if not inside:
-            reads.append(Path(cache_dir).name)
+            target = active_delivery_checks[-1] if active_delivery_checks else reads
+            target.append(Path(cache_dir).name)
         return real_read(cache_dir)
+
+    def delivery_check(*args, **kwargs):
+        reads_for_check = []
+        delivery_reads.append(reads_for_check)
+        active_delivery_checks.append(reads_for_check)
+        try:
+            return real_delivery_check(*args, **kwargs)
+        finally:
+            active_delivery_checks.pop()
 
     def latest(root, session_id):
         if not inside:
@@ -113,7 +124,8 @@ def _count_soulruns_own_reads(monkeypatch) -> tuple[list[str], list[str]]:
     monkeypatch.setattr(prepare, "_read_index", read)
     monkeypatch.setattr(prepare, "latest_cache_for_session", latest)
     monkeypatch.setattr(prepare, "prepare_execution_context", engine_prepares)
-    return reads, lookups
+    monkeypatch.setattr(_records, "delivery_run_for_write", delivery_check)
+    return reads, lookups, delivery_reads
 
 
 def test_one_call_looks_up_the_conversations_latest_run_once_and_reads_its_index_three_times(soulrun, agent, monkeypatch):
@@ -124,19 +136,22 @@ def test_one_call_looks_up_the_conversations_latest_run_once_and_reads_its_index
     from pathlib import Path
     first = soulrun(user_message=QUESTION, session_id="r1", **HOST)
     run = Path(first.cache_dir).name
-    reads, lookups = _count_soulruns_own_reads(monkeypatch)
+    reads, lookups, delivery_reads = _count_soulruns_own_reads(monkeypatch)
     again = soulrun(user_message="继续", session_id="r1", **HOST)
     assert again.cache_dir == first.cache_dir
     assert lookups == ["r1"]
     assert reads == [run, run, run]          # the lookup's own read, the checks' one read, the read after the engine wrote
+    assert delivery_reads == [[run], [run]]  # one ownership read before the delivery lock and one under it
 
 
 def test_a_new_conversations_first_call_scans_the_kept_runs_once(soulrun, agent, monkeypatch):
     for session in ("r2", "r3", "r4"):
         soulrun(user_message=QUESTION, session_id=session, **HOST)
-    reads, lookups = _count_soulruns_own_reads(monkeypatch)
-    soulrun(user_message=QUESTION, session_id="r5", **HOST)
+    reads, lookups, delivery_reads = _count_soulruns_own_reads(monkeypatch)
+    first = soulrun(user_message=QUESTION, session_id="r5", **HOST)
+    assert first.entry_mode == "fresh"
     assert lookups == ["r5"] and sorted(reads) == ["1", "2", "3"]
+    assert delivery_reads == [["4"], ["4"]]  # both ownership checks concern the newly created run
 
 
 def test_an_index_written_during_the_call_is_read_again(soulrun, agent):

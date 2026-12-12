@@ -8,6 +8,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from conftest import ROOT
 
 ENGINE = ROOT / "src" / "soulrun" / "soulrun_aiap"
@@ -23,7 +25,8 @@ def test_every_engine_file_matches_the_recorded_fingerprint():
 def test_the_manifest_states_version_source_and_digests(soulrun):
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert manifest["engine_version"] == soulrun.ENGINE_VERSION                  # whatever engine is bundled: its version
-    assert re.fullmatch(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?", manifest["engine_version"]), manifest["engine_version"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.(?:0|[1-9]\d*))?",
+                        manifest["engine_version"]), manifest["engine_version"]
     assert manifest["source"] and len(manifest["digest"]) == 64 and len(manifest["installed_digest"]) == 64
     # Only runtime files: everything the manifest records is installed with the package.
     assert manifest["file_count"] == len(manifest["files"]) == manifest["installed_file_count"]
@@ -85,8 +88,9 @@ def test_the_canonical_engine_keeps_its_identity_and_verified_runtime_sources():
     """Historical feature selectors are executable text, not material to scrub."""
     sys.path.insert(0, str(ROOT / "tools"))
     import sync_engine
-    assert sync_engine.canonical_problems(ENGINE, '1.0.0') == []
-    assert json.loads(MANIFEST.read_text(encoding='utf-8'))['source_form'] == 'canonical'
+    recorded = json.loads(MANIFEST.read_text(encoding='utf-8'))
+    assert sync_engine.canonical_problems(ENGINE, recorded['engine_version']) == []
+    assert recorded['source_form'] == 'canonical'
     card = json.loads((ENGINE / "agent_card.json").read_text(encoding="utf-8"))
     assert card["name"] == "soulrun_aiap" and card["program_id"] == "dev.soulrun.soulrun_aiap"
     assert card["version"] == json.loads(MANIFEST.read_text(encoding="utf-8"))["engine_version"]
@@ -114,14 +118,35 @@ def test_the_engines_own_integrity_records_hold():
     assert done.returncode == 0 and int(done.stdout.strip()) > 0, done.stdout + done.stderr
 
 
-def test_the_governance_document_keeps_current_rules_without_version_entries():
-    text = (ENGINE / "AIAP.md").read_text(encoding="utf-8")
+def _assert_current_governance(text, engine_version):
     assert not re.search(r"^#{2,3} (?:Historical Predecessor Versions|v\d+\.)", text, re.M)
+    recovery = f"Current Recovery Policy (SoulRun V{engine_version} candidate)"
     for heading in ("Governance Declaration", "Executor Runtime Notice", "Feature Overview", "Usage",
-                    "Current Recovery Policy (SoulRun V1.0.0 candidate)", "SoulRun Version Policy"):
+                    recovery, "SoulRun Version Policy"):
         assert text.count("## " + heading + "\n") == 1
+    assert re.findall(r"^## Current Recovery Policy[^\n]*$", text, re.M) == ["## " + recovery]
     assert text.rstrip().endswith(
         "Align Axiom 0: Human Sovereignty and Wellbeing. Version: AIAP V1.0.0. www.aiap.dev")
+
+
+def test_the_governance_document_keeps_current_rules_without_version_entries():
+    version = json.loads(MANIFEST.read_text(encoding="utf-8"))["engine_version"]
+    _assert_current_governance((ENGINE / "AIAP.md").read_text(encoding="utf-8"), version)
+
+
+@pytest.mark.parametrize("case", ["missing", "duplicate", "wrong-version", "extra-wrong-version"])
+def test_governance_recovery_heading_rejects_invalid_versions(case):
+    version = json.loads(MANIFEST.read_text(encoding="utf-8"))["engine_version"]
+    text = (ENGINE / "AIAP.md").read_text(encoding="utf-8")
+    heading = f"## Current Recovery Policy (SoulRun V{version} candidate)\n"
+    other_version = "9.9.9" if version != "9.9.9" else "9.9.8"
+    wrong = heading.replace(f"V{version} candidate", f"V{other_version} candidate")
+    _assert_current_governance(text, version)
+    replacement = {"missing": "", "duplicate": heading * 2, "wrong-version": wrong,
+                   "extra-wrong-version": heading + wrong}[case]
+    assert text.count(heading) == 1 and replacement != heading
+    with pytest.raises(AssertionError):
+        _assert_current_governance(text.replace(heading, replacement, 1), version)
 
 
 def test_a_file_changed_together_with_its_line_in_the_manifest_is_still_found(soulrun, tmp_path, subprocess_env):
@@ -147,3 +172,26 @@ def test_a_file_changed_together_with_its_line_in_the_manifest_is_still_found(so
     shown = json.loads(cli("--engine-info").stdout)
     assert shown["installed_digest_now"] != shown["installed_digest"]
     assert soulrun.engine_info()["installed_digest_now"] == soulrun.engine_info()["installed_digest"]   # the real one
+
+
+def test_native_and_sdk_hash_the_same_resource_files(soulrun, tmp_path, monkeypatch):
+    from soulrun import _engine, host
+
+    native = host.engine("lib.runtime_identity")
+    tools = tmp_path / "python_tools" / "lib"
+    tools.mkdir(parents=True)
+    (tmp_path / "document.json").write_bytes(b"{}")
+    monkeypatch.setattr(native, "__file__", str(tools / "runtime_identity.py"))
+    monkeypatch.setattr(_engine, "ENGINE_DIR", tmp_path)
+    baseline = _engine.installed_digest_now()
+    assert native.installed_digest() == baseline
+
+    (tmp_path / ".pytest_cache").write_bytes(b"cache marker")
+    (tools / ".execution_cache").mkdir()
+    (tools / ".execution_cache" / "cached.txt").write_bytes(b"cache artifact")
+    (tools / "__pycache__").write_bytes(b"nested cache marker")
+    (tools / "code.pyc").write_bytes(b"compiled bytecode")
+    assert _engine.installed_digest_now() == native.installed_digest() == baseline
+
+    (tmp_path / ".pyc").write_bytes(b"extra bare dot file")
+    assert native.installed_digest() == _engine.installed_digest_now() != baseline

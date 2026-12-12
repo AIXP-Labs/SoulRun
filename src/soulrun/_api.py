@@ -70,6 +70,7 @@ class Ctx:
     program_form: str | None = None
     system_prompt: str | None = None
     slim_fallback: str | None = None
+    _delivery_turn: dict | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __str__(self) -> str:
         return self.text
@@ -279,71 +280,51 @@ def _other_build(places: _select.Places, session_id: str, lookups: _RunLookups) 
     if index.get("run_state") not in prepare.PROTECTED_STATES:
         return None
     note = _records.read_run_record(places.soulrun_cache_dir, Path(latest).name)
-    digest = _engine.manifest().get("digest")
-    if note and note.get("engine_digest") == digest:
+    manifest = _engine.manifest()
+    digest = manifest.get("digest")
+    native_digest = index.get("engine_build_sha256")
+    installed_digest = manifest.get("installed_digest")
+    if (digest and installed_digest and note and note.get("engine_digest") == digest
+            and native_digest == installed_digest):
         return None
     return {"cache_dir": str(latest), "run_state": index.get("run_state"), "user_language": index.get("user_language"),
             "run_engine_version": str(index.get("engine_version") or ""), "engine_version": _engine.version(),
-            "recorded_digest": (note or {}).get("engine_digest"), "engine_digest": digest}
+            "recorded_digest": (note or {}).get("engine_digest"), "native_build_digest": native_digest,
+            "engine_digest": digest}
 
 
-def _other_build_turn(other: dict, message: str, places: _select.Places, human_turn: bool) -> Ctx:
-    """The unfinished run belongs to another engine build (docs/05SoulRun 80 B2). A machine turn is refused as before.
-    A human is asked - end that run, or work in another conversation - instead of the turn failing on every message.
-
-    Only a run of this very engine version can be ended here, and only by a message that is one of the engine's own
-    cancel words (prepare_cache.is_cancel_message): the engine's terminate_run marks it ended as a human ended it
-    (human_termination); no node of it is run by this build. A run of another version is left exactly as it is."""
+def _other_build_turn(other: dict, message: str, human_turn: bool) -> Ctx:
+    """Leave an unfinished foreign run untouched and refer the requester to its original build."""
     if not human_turn:
         raise UsageError('ENGINE_BUILD_MISMATCH', 'This unfinished run belongs to another or unknown engine build; '
                          'keep it in its original environment and use a new cache root.', field='cache_dir',
                          expected='the exact engine digest recorded when the run began')
     run = Path(other["cache_dir"]).name
-    endable = other["run_engine_version"] == other["engine_version"]
-    if endable and _engine.load("prepare_cache").is_cancel_message(message):
-        _engine.load("lib.engine_core").terminate_run(
-            other["cache_dir"], kind="human_termination", by="human",
-            reason="ended by the human: this run belongs to another engine build and cannot be continued by this one")
-        _records.add_to_run_record(places.soulrun_cache_dir, run, ended_as_other_build=other["engine_digest"])
-        zh = (f"那一场旧运行（{run}）已经结束：只把它标记为终止，现在的引擎没有往下执行它的任何步骤。",
-              ("它已有的记录原样保留", "现在可以在这个对话里发新的请求"), (), None)
-        en = (f"The old run ({run}) has ended: it was only marked as ended; the engine in use ran none of its steps.",
-              ("What it had recorded is kept as it was", "You can send a new request in this conversation now"), (), None)
-        return _doubt("ENGINE_BUILD_RUN_ENDED", message, zh, en, actions=[], facts={**other, "ended": True},
-                      run_language=other["user_language"])
     state_zh = "在等你回答" if other["run_state"] == "WAITING_USER" else "还在进行"
     state_en = "waiting for your answer" if other["run_state"] == "WAITING_USER" else "still in progress"
     why_zh = "没有记录是哪个引擎构建开的" if other["recorded_digest"] is None else "是另一个引擎构建开的"
     why_en = "has no record of the engine build that began it" if other["recorded_digest"] is None \
         else "was begun by another engine build"
-    options = [({"action": "ask", "arguments": {"session_id": None}}, "在另一个对话里发新的请求（换一个 session_id）",
-                "Send a new request in another conversation (another session_id)"),
-               ({"action": "cancel", "arguments": {}}, "先不处理（那一场原样保留）", "Leave it for now (that run is kept as it is)")]
-    if endable:
-        options.insert(0, ({"action": "call", "arguments": {"user_message": "取消"}},
-                           "回复「取消」：结束那一场（只标记为终止，不再执行它的任何步骤）",
-                           "Reply \"cancel\": end that run (it is only marked as ended; none of its steps is run)"))
-        lines_zh = ("那一场原样保留，这一轮什么也没有改", "现在的引擎不能接着跑它，即使版本号相同")
-        lines_en = ("That run is kept as it was; nothing was changed this turn",
-                    "The engine in use cannot continue it, even under the same version number")
-        advice_zh = "建议：那一场不再需要就回复「取消」结束它；要接着跑，回到开它的那个环境。这只是建议，由你决定。"
-        advice_en = ("Suggestion: if that run is no longer needed, reply \"cancel\" to end it; to continue it, go back to "
-                     "the environment that began it. This is only a suggestion; the choice is yours.")
-    else:
-        lines_zh = ("那一场原样保留，这一轮什么也没有改",
-                    f"那一场是引擎 {other['run_engine_version'] or '（未知版本）'} 开的，现在的引擎 {other['engine_version']} 不能接着跑，也不能结束它")
-        lines_en = ("That run is kept as it was; nothing was changed this turn",
-                    f"It was begun by engine {other['run_engine_version'] or '(unknown version)'}; the engine in use "
-                    f"({other['engine_version']}) can neither continue it nor end it")
-        advice_zh = "建议：要接着跑或结束那一场，回到开它的那个环境；新的请求放到另一个对话里。这只是建议，由你决定。"
-        advice_en = ("Suggestion: to continue or end that run, go back to the environment that began it; send new requests "
-                     "in another conversation. This is only a suggestion; the choice is yours.")
-    zh = (f"这个对话有一场没做完的运行（{run}，{state_zh}），它{why_zh}，所以这一轮没有交给引擎。", lines_zh,
-          tuple(label for _, label, _ in options), advice_zh)
-    en = (f"This conversation has an unfinished run ({run}, {state_en}) that {why_en}, so this turn was not handed to the engine.",
-          lines_en, tuple(label for _, _, label in options), advice_en)
+    options = [
+        ({"action": "ask", "arguments": {"session_id": None}}, "在另一个对话里发新的请求（换一个 session_id）",
+         "Send a new request in another conversation (another session_id)"),
+        ({"action": "cancel", "arguments": {}}, "先不处理（那一场原样保留）",
+         "Leave it for now (that run is kept as it is)"),
+    ]
+    zh = (
+        f"这个对话有一场没做完的运行（{run}，{state_zh}），它{why_zh}，所以这一轮没有交给引擎。",
+        ("那一场原样保留，这一轮什么也没有改", "现在的引擎不能接着跑，也不能结束它"),
+        tuple(label for _, label, _ in options),
+        "建议：要接着跑或结束那一场，回到开它的那个环境；新的请求放到另一个对话里。这只是建议，由你决定。",
+    )
+    en = (
+        f"This conversation has an unfinished run ({run}, {state_en}); it {why_en}, so this turn was not handed to the engine.",
+        ("That run is kept as it was; nothing was changed this turn", "This build can neither continue nor end that run"),
+        tuple(label for _, _, label in options),
+        "Suggestion: to continue or end that run, go back to the environment that began it. Use another conversation for a new request.",
+    )
     return _doubt("ENGINE_BUILD_MISMATCH", message, zh, en, actions=[action for action, _, _ in options],
-                  facts={**other, "endable": endable}, run_language=other["user_language"])
+                  facts={**other, "endable": False}, run_language=other["user_language"])
 
 
 def _run_programs(cache_dir: Path) -> list[Path] | None:
@@ -733,7 +714,7 @@ def run(user_message: str | None = None, *,
             with _engine.translated():
                 doubt = _doubts(cache_dir, message, sid, places, designated, lookups)
                 if doubt is None and (other := _other_build(places, sid, lookups)) is not None:
-                    doubt = _other_build_turn(other, message, places, human_turn)
+                    doubt = _other_build_turn(other, message, human_turn)
                 kept = None if designated else _kept_designation(sid, places, lookups)
             if doubt is not None:
                 return _context(doubt, places, sid)
@@ -790,16 +771,17 @@ def run(user_message: str | None = None, *,
             blocks, form = [*blocks, program], "full"
     # The slim program is handed out by engine node: this turn starts a new record of what it was given, which SoulRun's
     # command line adds to after each engine reply. A turn in another form keeps nothing from an earlier slim turn.
-    if data.get("cache_dir"):
+    delivery_turn = turn if turn and turn.get("turn") is not None and turn.get("trace_id") else None
+    if data.get("cache_dir") and delivery_turn is not None:
         if form == "slim":
-            _slim.start_turn(data["cache_dir"], data.get("entry_mode"), turn=turn)
+            _slim.start_turn(data["cache_dir"], data.get("entry_mode"), turn=delivery_turn)
         else:
-            _records.clear_delivered(data["cache_dir"])
+            _records.clear_delivered(data["cache_dir"], turn=delivery_turn)
     prompt = _blocks.system_prompt(form if kind == "program" else ("slim" if slim and not problem else None))
     return Ctx(kind=kind, text=_blocks.join(blocks), blocks=tuple(blocks), cache_dir=data.get("cache_dir"),
                entry_mode=data.get("entry_mode"), turn_id=data.get("turn_id"), session_id=data.get("session_id"),
                program=program, places=_places_view(places), data=dict(data), program_form=form,
-               system_prompt=prompt, slim_fallback=fallback)
+               system_prompt=prompt, slim_fallback=fallback, _delivery_turn=delivery_turn)
 
 
 # The slim form gives way to the entry-path form, for one turn or for the rest of a conversation, when it cannot be used

@@ -36,12 +36,11 @@ import privacy_rules  # noqa: E402  - the rules every privacy check shares
 
 ROOT = Path(__file__).resolve().parent.parent
 DOC_SUFFIXES = {".md"}
-SKIP_DIR_NAMES = {".execution_cache", ".soulrun_cache", ".soulrun", ".engine_backups", ".git", ".pytest_cache",
-                  ".ruff_cache", ".venv", "venv", "__pycache__", "build", "dist"}
 ENGINE_DIRNAME = "soulrun_aiap"                     # src/soulrun/soulrun_aiap: the engine's own files
 
 # ---- the shared footer --------------------------------------------------------------------------------------
 DOMAIN = "www.soulrun.dev"
+README_DOMAIN = f"[{DOMAIN}](https://{DOMAIN}/)"
 ALIGN = "Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V{version}. {domain}"
 LICENSE_LINE = "[Apache License 2.0](LICENSE) - Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev"
 PROJECTS = ("HSAW", "AIZP", "AIIP", "AIKP", "AIJP", "AINP", "AILP", "AIVP", "AIRP", "AIBP", "AIAP", "AISP", "AISOP",
@@ -83,10 +82,14 @@ ALIGN_ANY = re.compile(r"^Align Axiom 0: .*$", re.M)
 
 # ---- versions -----------------------------------------------------------------------------------------------
 RELEASE = r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?"
-RELEASE_VERSION = re.compile(RELEASE)                # a release version: 1.0.1, 1.1.0rc1 (also an engine version)
+RELEASE_VERSION = re.compile(RELEASE)
+SEMVER_ENGINE_PRERELEASE = r"\d+\.\d+\.\d+-(?:alpha|beta|rc)\.(?:0|[1-9]\d*)"
+ENGINE_RELEASE = rf"(?:{RELEASE}|{SEMVER_ENGINE_PRERELEASE})"
+ENGINE_VERSION = re.compile(ENGINE_RELEASE)
+LOCAL_PACKAGE_VERSION = re.compile(rf"({RELEASE})\+[a-z0-9]+(?:\.[a-z0-9]+)*")
 # Where a document names SoulRun's own version: the footers, the stage line of the contribution guides and the head
 # lines of the guides. --set-version writes every one; the gate checks every one.
-VERSION_SPOTS = (re.compile(r"(Version: SoulRun V)([0-9][0-9A-Za-z.+-]*?)(\. <?www\.soulrun\.dev)"),
+VERSION_SPOTS = (re.compile(r"(Version: SoulRun V)([0-9][0-9A-Za-z.+-]*?)(\. [<\[]?www\.soulrun\.dev)"),
                  re.compile(r"(Stage Status \(V)([0-9][0-9A-Za-z.+-]*)(\))"),
                  re.compile(r"(阶段状态（V)([0-9][0-9A-Za-z.+-]*)(）)"),
                  re.compile(rf"(current version: V)({RELEASE})(, )"),
@@ -94,9 +97,11 @@ VERSION_SPOTS = (re.compile(r"(Version: SoulRun V)([0-9][0-9A-Za-z.+-]*?)(\. <?w
                  re.compile(rf"(\| SoulRun V)({RELEASE})(，引擎 )"),
                  re.compile(rf"(本指南对应 SoulRun V)({RELEASE})(。)"))
 # Where a document names the engine's version: written by tools/upgrade_engine.py, checked against the engine manifest.
-ENGINE_SPOTS = (re.compile(rf"(SoulRun engine `)({RELEASE})(` \(`soulrun\.ENGINE_VERSION`\))"),
-                re.compile(rf"(SoulRun 引擎 `)({RELEASE})(`（`soulrun\.ENGINE_VERSION`）)"),
-                re.compile(rf"(，引擎 )({RELEASE})( \|)"))
+ENGINE_SPOTS = (re.compile(rf"(SoulRun engine `)({ENGINE_RELEASE})(` \(`soulrun\.ENGINE_VERSION`\))"),
+                re.compile(rf"(SoulRun 引擎 `)({ENGINE_RELEASE})(`（`soulrun\.ENGINE_VERSION`）)"),
+                re.compile(rf"(the bundled engine is version )({ENGINE_RELEASE})(\. The processes below)"),
+                re.compile(rf"(内置引擎版本为 )({ENGINE_RELEASE})(。下方流程)"),
+                re.compile(rf"(，引擎 )({ENGINE_RELEASE})( \|)"))
 # What no document may name any more: the old development versions and the engine's old name.
 STALE = re.compile(r"7\.0\.0(?:-alpha\.\d+|a\d+(?:\.dev\d+)?)|\balpha\.\d+|\ba1\d\d\b|SoulBot Execute Engine|"
                    r"SoulBot 执行引擎|soulbot_execute_engine(?!_aiap)")
@@ -209,9 +214,19 @@ def anchors(path: Path, cache: dict[Path, set[str]]) -> set[str]:
 
 def _name(path: Path, root: Path) -> str:
     try:
-        return path.resolve().relative_to(root.resolve()).as_posix()
+        return privacy_rules.safe_label(path.resolve().relative_to(root.resolve()).as_posix())
     except ValueError:
-        return path.as_posix()
+        return privacy_rules.safe_label(path.name)
+
+
+def _public_path(path: Path, root: Path) -> bool:
+    """A local link must not cause an anchor read in a private folder or outside the checkout."""
+    try:
+        relative = path.resolve().relative_to(root.resolve()).as_posix()
+    except (ValueError, RuntimeError, OSError):
+        return False
+    return not (privacy_rules.cache_path(relative) or privacy_rules.private_directory([relative])
+                or privacy_rules.private_file(relative))
 
 
 def scan_file(path: Path, root: Path = ROOT, cache: dict[Path, set[str]] | None = None) -> list[Finding]:
@@ -224,6 +239,8 @@ def scan_file(path: Path, root: Path = ROOT, cache: dict[Path, set[str]] | None 
         return [Finding(name, 1, "encoding", "not valid UTF-8")]
     blocks, unclosed, visible = _fences(text)
     findings = []
+    if privacy_rules.contains_private_word(text):
+        findings.append(Finding(name, 1, "local-id", "private build marker"))
     if unclosed is not None:
         findings.append(Finding(name, unclosed, "fence", "unterminated fenced code block"))
     for opening, language, body in blocks:
@@ -231,7 +248,7 @@ def scan_file(path: Path, root: Path = ROOT, cache: dict[Path, set[str]] | None 
             try:
                 ast.parse(body)
             except SyntaxError as exc:
-                findings.append(Finding(name, opening + (exc.lineno or 1), "python", f"invalid fenced Python: {exc.msg}"))
+                findings.append(Finding(name, opening + (exc.lineno or 1), "python", "invalid fenced Python"))
     for label, pattern in _SECRET_PATTERNS.items():
         findings += [Finding(name, _line_number(text, m.start()), "secret", label) for m in pattern.finditer(text)]
     kept: list[tuple[int, int]] = []                       # one finding a path, though two rules may see it
@@ -239,26 +256,35 @@ def scan_file(path: Path, root: Path = ROOT, cache: dict[Path, set[str]] | None 
         if not kept or start >= kept[-1][1]:
             kept.append((start, end))
     findings += [Finding(name, _line_number(text, start), "local-path", "machine-specific absolute path") for start, _ in kept]
-    findings += [Finding(name, _line_number(text, at), "email", f"an e-mail address: {address}")
-                 for address, at in privacy_rules.emails(text)]
+    findings += [Finding(name, _line_number(text, at), "email", "unapproved e-mail address")
+                 for _, at in privacy_rules.emails(text)]
+    for kind, pattern, detail in (("secret", privacy_rules.URL_USERINFO, "URL user information"),
+                                  ("local-id", privacy_rules.PERSONAL_SID, "personal SID")):
+        findings += [Finding(name, _line_number(text, m.start()), kind, detail) for m in pattern.finditer(text)]
     visible = _blank(_CODE_SPAN_RE, _blank(_HTML_COMMENT_RE, visible))   # a link in code or in a comment is not one
     targets = [(m, _INLINE_LINK_RE) for m in _INLINE_LINK_RE.finditer(visible)]
     targets += [(m, _REFERENCE_LINK_RE) for m in _REFERENCE_LINK_RE.finditer(visible)]
     targets += [(m, _HTML_LINK_RE) for m in _HTML_LINK_RE.finditer(visible)]
     for match, _ in sorted(targets, key=lambda item: item[0].start()):
         target = match.group("target").strip().strip("<>")
-        split = urlsplit(target)
+        line = _line_number(visible, match.start())
+        try:
+            split = urlsplit(target)
+        except ValueError:
+            findings.append(Finding(name, line, "link", "invalid URL"))
+            continue
         if not target or target.startswith("//") or split.scheme or split.netloc or any(c in target for c in "{}$"):
             continue
         raw, fragment = unquote(split.path), unquote(split.fragment)
-        line = _line_number(visible, match.start())
         # A link starting with / is read from the repository's root, as GitHub reads it.
         destination = path if not raw else (root / raw.lstrip("/") if raw.startswith("/") else path.parent / raw)
-        if not destination.exists():
-            findings.append(Finding(name, line, "link", f"missing target: {target}"))
+        if not _public_path(destination, root):
+            findings.append(Finding(name, line, "link", "target outside the public source tree"))
+        elif not destination.exists():
+            findings.append(Finding(name, line, "link", f"missing target: {privacy_rules.safe_label(target)}"))
         elif fragment and destination.is_file() and destination.suffix.lower() in DOC_SUFFIXES \
                 and fragment not in anchors(destination, cache):
-            findings.append(Finding(name, line, "anchor", f"missing fragment: {target}"))
+            findings.append(Finding(name, line, "anchor", f"missing fragment: {privacy_rules.safe_label(target)}"))
     return findings
 
 
@@ -269,7 +295,7 @@ def doc_files(root: Path = ROOT) -> list[Path]:
         if path.suffix.lower() not in DOC_SUFFIXES or not path.is_file():
             continue
         folders = path.relative_to(root).parts[:-1]
-        if any(part in SKIP_DIR_NAMES for part in folders) or ENGINE_DIRNAME in folders:
+        if ENGINE_DIRNAME in folders or path.is_symlink() or not _public_path(path, root):
             continue
         found.append(path)
     return found
@@ -283,8 +309,15 @@ def current_versions(root: Path = ROOT) -> tuple[str, str]:
     return package, engine
 
 
+def documented_package_version(package: str) -> str:
+    """Public docs describe the release underneath a local build's PEP 440 metadata."""
+    local = LOCAL_PACKAGE_VERSION.fullmatch(package)
+    return local.group(1) if local else package
+
+
 def version_findings(root: Path = ROOT) -> list[Finding]:
     package, engine = current_versions(root)
+    package = documented_package_version(package)
     findings = []
     for path in doc_files(root):
         text = path.read_text(encoding="utf-8")
@@ -338,7 +371,7 @@ def readme_footer_findings(name: str, text: str, version: str) -> list[Finding]:
         problem(f"no {rule['sections'][0]} section after the table")
     if f"{rule['sections'][1]}\n\n{LICENSE_LINE}\n" not in footer:
         problem(f"the {rule['sections'][1]} section must read: {LICENSE_LINE}")
-    align = ALIGN.format(version=version, domain=f"<{DOMAIN}>")
+    align = ALIGN.format(version=version, domain=README_DOMAIN)
     ending = f"---\n\n{align}\n\n{rule['anchor']}\n\n{rule['block']}"
     if not text.endswith(ending):
         problem(f"the file must end with the Axiom 0 line ('{align}'), {rule['anchor']} and the "
@@ -348,6 +381,7 @@ def readme_footer_findings(name: str, text: str, version: str) -> list[Finding]:
 
 def footer_findings(root: Path = ROOT) -> list[Finding]:
     package, _ = current_versions(root)
+    package = documented_package_version(package)
     findings = []
     for name in REQUIRED_DOCS:
         if not (root / name).is_file():
@@ -405,7 +439,7 @@ def set_version(root: Path, version: str) -> list[str]:
 
 def set_engine_version(root: Path, version: str) -> list[str]:
     """The engine's version where a document names it (tools/upgrade_engine.py calls this). Returns the files changed."""
-    if not RELEASE_VERSION.fullmatch(version):
+    if not ENGINE_VERSION.fullmatch(version):
         raise SystemExit(f"{version!r} is not a release version such as 1.0.1")
     changed = []
     for path in doc_files(root):
@@ -419,12 +453,33 @@ def set_engine_version(root: Path, version: str) -> list[str]:
     return changed
 
 
+def runtime_manifest_findings(root: Path = ROOT) -> list[Finding]:
+    manifest = json.loads((root / "src/soulrun/engine_manifest.json").read_text(encoding="utf-8"))
+    findings = []
+    for name, pattern in (
+        ("README.md", r"^Current installed engine resources: (\d+)\. Digest: `([a-f0-9]{64})`\.$"),
+        ("README_CN.md", r"^当前安装内核资源：(\d+) 份。摘要：`([a-f0-9]{64})`。$"),
+    ):
+        path = root / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        matches = list(re.finditer(pattern, text, re.M))
+        if len(matches) != 1 or matches[0].groups() != (
+            str(manifest["installed_file_count"]), manifest["installed_digest"],
+        ):
+            line = _line_number(text, matches[0].start()) if matches else 1
+            findings.append(Finding(name, line, "engine-manifest",
+                                    "current installed resource count and digest must match the engine manifest exactly once"))
+    return findings
+
+
 def check(root: Path = ROOT, paths: list[Path] | None = None) -> tuple[int, list[Finding]]:
     files = paths if paths is not None else doc_files(root)
     cache: dict[Path, set[str]] = {}
     findings = [f for path in files for f in scan_file(path, root, cache)]
     if paths is None:
-        findings += version_findings(root) + footer_findings(root)
+        findings += version_findings(root) + footer_findings(root) + runtime_manifest_findings(root)
     return len(files), sorted(set(findings))
 
 
@@ -444,7 +499,8 @@ def main(argv: list[str] | None = None) -> int:
     if args:
         missing = [a for a in args if not Path(a).exists()]
         if missing:
-            print(f"docs: missing: {', '.join(missing)}", file=sys.stderr)
+            names = ', '.join(privacy_rules.safe_label(Path(arg).name) for arg in missing)
+            print(f"docs: missing: {names}", file=sys.stderr)
             return 2
         paths = []
         for arg in map(Path, args):

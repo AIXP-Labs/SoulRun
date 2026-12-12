@@ -118,14 +118,16 @@ import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import aisop_parse, delivery_obligations, evidence_views, final_answer, hsaw_gate, program_loader, registry, render, schema_lite, source_support
+from . import aisop_parse, confirmation_guard, delivery_obligations, evidence_views, final_answer, hsaw_gate, program_loader, registry, render, schema_lite, source_support
 from . import repairs   # alpha.99 (doc 239): repairs instead of refusals
-from . import program_binding, program_guard, dispatch_budget, conditional_reply, dispatch_scope, dispatch_lifecycle, hsaw_readjudication
+from . import aisp_entry, program_binding, program_guard, dispatch_budget, conditional_reply, dispatch_scope, dispatch_lifecycle, hsaw_readjudication
+from . import package_reference_reads, confirm_clock, confirm_choice_policy, confirm_timeout_policy
+from .confirm_clock import confirmation_adapter
 from . import model_view, reply_io   # alpha.106 (doc 265 E3): the resume brief's next capture and printed size
 from . import contracts as _contracts   # alpha.97 (doc 233): the resident payload rules are contract data
-from .run_store import MANIFEST, RunStore, RunStoreError, atomic_write_bytes, dumps, now_iso, seal_process_output, sha256_bytes, strict_loads
+from .run_store import MANIFEST, RunStore, RunStoreError, _regular_path, atomic_write_bytes, dumps, lifecycle_lock, now_iso, seal_process_output, sha256_bytes, strict_loads
 
-ENGINE_VERSION = "1.0.0"
+ENGINE_VERSION = "1.0.3"
 SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schemas"
 NODE_MATCH, NODE_SETUP, NODE_REPORT, NODE_DIRECT = "Router.match", "Router.cache-setup", "Engine.execute-report", "DirectReply"
 NODE_FINAL = "Engine.final-answer"   # alpha.45 (doc 90/91): the answer node after the execution report - no PLAN block, no node block; its public block is final_answer.txt
@@ -179,6 +181,7 @@ MAIN_DISPATCH_VIEW = ("node", "steps", "dispatch", "gate", "resume", "public_pla
 MAIN_DISPATCH_SECTIONS = ("resume.dispatch_segments", "resume.presentation")   # the rule sections addressed to the main executor
 CANCEL_WORDS = {"取消", "cancel", "拒绝", "reject", "no", "否"}
 TERMINATE_WORDS = {"终止", "stop", "abort", "结束", "terminate", "quit"}
+CONFIRM_CONTROL_WORDS = CANCEL_WORDS | TERMINATE_WORDS
 # docs/05SoulRun 90 (problem 41; ledger decisions 183 to 187, protection first): a self-reported execution time is a digit tied
 # to a timing field - after the field in its clause or inside a bracket opened there; in the structure below a heading, label or
 # caption line that names the field (decision 185: a caption is a line naming it that does not end a sentence; decision 186: below
@@ -632,6 +635,12 @@ class EngineError(Exception):
 
     def as_dict(self) -> dict:
         return {"code": self.code, "field": self.field, "expected": self.expected, "example": self.example, "message": self.message}
+
+
+class _ConfirmationPrewaitError(EngineError):
+    def __init__(self, step, reason):
+        super().__init__("CONFIRM_ARGUMENT_ERROR", reason, field=f"steps.{step}")
+        self.step = step
 
 
 # ---------------------------------------------------------------------------
@@ -1109,6 +1118,41 @@ def _self_dispatch(index: dict, entry: dict, visit: int) -> tuple[str, dict | No
             return key, record
     key = _node_key(entry["name"], visit)
     return key, (index["nodes"].get(key) or {}).get("dispatch")
+
+
+def _native_aisp_entry_agents(program) -> bool:
+    return (program is not None and program.aisp_entry is not None and program.loading_mode == 'node'
+            and any(isinstance(fn, dict) and fn.get('execute_mode') == 'agent' for fn in program.entry.functions.values()))
+
+
+def _native_aisp_claimed_owner(index, program, entry) -> bool:
+    """Retain an already authenticated occurrence across host capability refresh."""
+    if not (_native_aisp_entry_agents(program) and dispatch_scope.enabled(index)
+            and dispatch_scope.is_main(index, entry) and _declared_mode(program, entry) == 'agent'):
+        return False
+    current = index['current']
+    if current['name'] != entry['name']:
+        return False
+    _, record = _self_dispatch(index, entry, current['visit'])
+    return bool(record and record.get('mode') == 'agent' and record.get('state') == 'CLAIMED'
+                and record.get('ticket') and not record.get('paused_at')
+                and record.get('scope_root') == {'node': entry['name'], 'visit': current['visit']})
+
+
+def _native_aisp_agent_unavailable(index, program, entry) -> bool:
+    """Refuse the known missing-capability downgrade for an explicit native AISP agent occurrence."""
+    return (_native_aisp_entry_agents(program) and dispatch_scope.is_main(index, entry)
+            and _declared_mode(program, entry) == 'agent'
+            and (not _host_has_agent_tool(index) or _no_agent_normal(index))
+            and not _native_aisp_claimed_owner(index, program, entry))
+
+
+def _require_native_aisp_agent(index, program, entry) -> None:
+    if _native_aisp_agent_unavailable(index, program, entry):
+        raise EngineError('AISP_AGENT_CAPABILITY_UNAVAILABLE',
+                          'The current authored Agent occurrence cannot be served or committed inline.',
+                          field='host_tools.agent',
+                          expected='An Agent-capable trusted host on this run with node dispatch enabled.')
 
 
 def _should_dispatch(index: dict, program, entry: dict) -> bool:
@@ -2149,9 +2193,11 @@ def _load_bound_program(run_input, target):
     try:
         program = program_loader.load_program(target['dir'], target['entry_file'], binding=binding)
         routed = run_input.get('routed') or {}
-        if (routed.get('dir'), routed.get('entry_file')) == (target['dir'], target['entry_file']) \
-                and routed.get('execution_loading_mode') in {'node', 'normal'}:
-            program.runtime_loading_mode = routed['execution_loading_mode']
+        if (routed.get('dir'), routed.get('entry_file')) == (target['dir'], target['entry_file']):
+            if routed.get('execution_loading_mode') in {'node', 'normal'}:
+                program.runtime_loading_mode = routed['execution_loading_mode']
+            if run_input.get('program_binding_policy'):
+                _verify_aisp_route_resources(program, routed)
         return program
     except program_loader.ProgramError as exc:
         error = EngineError(exc.code, exc.detail, field='program',
@@ -2160,6 +2206,40 @@ def _load_bound_program(run_input, target):
         error.changes = getattr(exc, 'changes', [])
         error.binding_target = dict(dir=target['dir'], entry_file=target['entry_file'])
         raise error from exc
+
+
+def _verify_aisp_route_resources(program, routed):
+    if program.aisp_entry is None and 'aisp_read_only_resources' not in routed:
+        return
+    expected = routed.get('aisp_read_only_resources')
+    valid = isinstance(expected, dict) and all(
+        isinstance(name, str) and isinstance(record, dict)
+        and type(record.get('bytes')) is int and isinstance(record.get('sha256'), str)
+        for name, record in expected.items()
+    )
+    if not valid or program.aisp_entry is None:
+        changes = [{'kind': 'BASELINE_INVALID'}]
+    else:
+        try:
+            actual = aisp_entry.capture_resources(program.dir, program.aisp_entry)
+        except aisp_entry.AispEntryError as exc:
+            changes = [{'kind': 'UNREADABLE', 'file': 'AISP read-only resources', 'reason': str(exc)}]
+        else:
+            # Use the existing drift row shape so orphan recovery can restore or cancel this stop too.
+            base = {'directory': str(program.dir.resolve()), 'entry_file': program.entry_file, 'errors': {}}
+            if actual == expected:
+                return
+            def hashes(resources):
+                return {name: {key: item[key] for key in ('bytes', 'sha256')}
+                        for name, item in resources.items()}
+            changes = program_binding.differences(dict(base, files=hashes(expected)), dict(base, files=hashes(actual)))
+            if not changes:
+                changes = [{'kind': 'BASELINE_INVALID'}]
+    if changes:
+        error = program_loader.ProgramError('PROGRAM_DRIFT_DETECTED',
+                                             'the selected AISP read-only resource binding changed')
+        error.changes = changes
+        raise error
 
 
 def _program_name(index: dict) -> str:
@@ -2191,6 +2271,8 @@ def _permission_for(program: program_loader.Program | None, sys_name: str | None
     """R-24 sys.* permission pre-check: allowed / denied / undeclared."""
     if not sys_name:
         return "undeclared"
+    if sys_name == aisop_parse.E3_SYS_CALL:
+        return "denied"
     perms = program.permissions if program else None
     if not perms:
         return "undeclared"
@@ -3371,6 +3453,9 @@ def _module_delegation_steps(program, entry, view) -> set[str]:
     matched = set()
     for step in view['steps']:
         work = (step.get('assert') or {}).get('work') or step['text']
+        if (module.get('bound_call') or {}).get('step') == step['key']:
+            matched.add(step['key'])
+            continue
         target = step.get('sub_task')
         if not target and isinstance(work, str):
             call = re.match(r'(?:Delegate\s+to|委托|进入)\s+([A-Za-z0-9_][\w.-]*(?:::[A-Za-z_]\w*)?)',
@@ -3395,7 +3480,11 @@ def _view_for(program, entry: dict) -> dict | None:
     if entry["kind"] not in ("business", "sub") or program is None:
         return None
     try:
-        view = program_loader.node_view(program, _bare(entry), entry.get("task") or "main", entry.get("doc"))
+        view = program_loader.node_view(program, _bare(entry), entry.get("task") or "main", entry.get("doc"),
+                                        observe_external_confirmation_syntax=entry["kind"] == "sub")
+        if view["known_unreadable_call_unavailable"]:
+            raise EngineError("MODULE_METADATA_ROUTE_UNAVAILABLE",
+                              "An initially unreadable file needs a supported standalone native call.")
         from . import module_inputs
         module_inputs.values(view)
         return view
@@ -3447,9 +3536,8 @@ def _write_index(store: RunStore, index: dict) -> str:
 def set_host_fields(cache_dir: str | Path, **fields) -> dict:
     """Record host-reported facts (turn id, channel, model, entry mode, persistence) in the index `host` group."""
     store = RunStore(cache_dir)
-    with store.lock():
+    with lifecycle_lock(cache_dir):
         index = store.read_index()
-        program_guard.assert_run_version(index)
         host = index.get("host") or {}
         host.update({k: v for k, v in fields.items()})
         index["host"] = host
@@ -3460,7 +3548,7 @@ def set_host_fields(cache_dir: str | Path, **fields) -> dict:
 def record_transport_wait(cache_dir: str | Path, *, since: str | None = None, reason: str = "", code: str = "TRANSPORT_WAIT") -> dict:
     """Record host recovery anchors and raw wait; only their overlap with ready->end is deducted."""
     store = RunStore(cache_dir)
-    with store.lock():
+    with lifecycle_lock(cache_dir):
         index = store.read_index()
         program_guard.assert_run_version(index)
         if index["run_state"] != "RUNNING" or not index["current"].get("name"):
@@ -3500,7 +3588,7 @@ def unindexed_stop(cache_dir: str | Path) -> bool:
     Record 90 round 4 (B6): malformed data never raises here - it is not recognised (False), and prepare records the
     transport wait and the interruption as before (dispatch_budget.unindexed_stop)."""
     store = RunStore(cache_dir)
-    with store.lock():
+    with lifecycle_lock(cache_dir):
         return dispatch_budget.unindexed_stop(store, store.read_index()) is not None
 
 
@@ -3531,6 +3619,30 @@ def terminate_run(cache_dir: str | Path, *, kind: str, by: str, reason: str) -> 
         if index["run_state"] in TERMINAL_STATES:
             return {"status": "ALREADY_TERMINAL", "run_state": index["run_state"]}
         if index["run_state"] == "WAITING_USER":
+            question_id = index["gate"]["question_id"]
+            record_path = store.gate_path(question_id) if question_id else None
+            record = store.read_json(record_path) if record_path is not None and store.exists_path(record_path) else {}
+            window = record.get("confirmation_window")
+            if window is not None:
+                if (record.get("confirmation_failure") or {}).get("error_type") == "confirm_rejected":
+                    return _finish_timed_rejection(store, index, record)
+                if record.get("answered_at") or window.get("decision_ns") is not None:
+                    # The answer record was written before an interrupted index update.
+                    # Keep it as evidence, but do not turn it into a resumable choice.
+                    _require_timed_occurrence(index, record)
+                    index["nodes"][_node_key(record["node"], record["visit"])]["status"] = "FAILED"
+                    index["anomalies_summary"].append({
+                        "node": record["node"], "code": "CONFIRM_DECISION_NOT_COMMITTED",
+                        "text": f"closed gate {question_id} with an answer record and no accepted index update",
+                    })
+                    close_dispatch_tickets(store, index, reason)
+                else:
+                    tick = None
+                    if window["start_ns"] is not None and _owned_confirmation_adapter(store, window) is not None:
+                        tick, terminal = _timed_tick(store, index, record)
+                        if terminal:
+                            return terminal
+                    return _finish_timed_wait(store, index, record, "host_ended", tick)
             for t in index["tickets"]:
                 if t["state"] == "READY":
                     t["state"] = "RETIRED"
@@ -3572,10 +3684,12 @@ def init_run(cache_dir: str | Path, *, agent_dir: str | Path | None = None, regi
     if store.exists():
         raise EngineError("RUN_EXISTS", f"{store.index_path} already exists; call next-node without initialisation")
     snapshot: list[dict] = []
+    program_bindings = {}
     registry_info = None
     if entry_path:
-        p = program_loader.load_program(entry_path)
+        p = program_loader.load_program(entry_path, capture_initial=True)
         snapshot.append(_snapshot_entry(p.dir, p.entry_file))
+        program_bindings[str((p.dir / p.entry_file).resolve())] = p.startup_binding
     if agent_dir:
         try:
             catalog = registry.collect_registry(agent_dir)
@@ -3594,6 +3708,7 @@ def init_run(cache_dir: str | Path, *, agent_dir: str | Path | None = None, regi
                                {"name": None, "entry_path": None, "entry_file": None, "trust_level": None,
                                 "loading_mode": None, "permissions_digest": None, "checks": [], "skipped_files": []},
                                _budget_for("engine", None), render.detect_language(user_message))
+    index['engine_build_sha256'] = program_guard.current_build_digest()
     index["route"]["snapshot"] = [s["package"] for s in snapshot]
     if registry_info:
         index["route"]["catalog_sha256"] = registry_info["catalog_sha256"]
@@ -3602,13 +3717,23 @@ def init_run(cache_dir: str | Path, *, agent_dir: str | Path | None = None, regi
     index["current"] = {"name": NODE_MATCH, "visit": 1}
     index["nodes"][NODE_MATCH] = RunStore.new_node_entry(1)
     with store.lock():
-        _write_run_input(store, {"user_message": user_message, "snapshot": snapshot, "registry_roots": list(registry_roots or []),
+        if store.exists():
+            raise EngineError("RUN_EXISTS", f"{store.index_path} already exists; call next-node without initialisation")
+        for package in snapshot:
+            key = str((Path(package['dir']) / package['entry_file']).resolve())
+            if key not in program_bindings:
+                program_bindings[key] = program_binding.capture_run(package['dir'], package['entry_file'])
+        run_input = {"user_message": user_message, "snapshot": snapshot, "registry_roots": list(registry_roots or []),
                                  "agent_dir": str(agent_dir) if agent_dir else None, "registry": registry_info,
                                  "entry_path": entry_path, "workspace_dir": workspace_dir, "routed": None,
                                  "previous_route": dict(previous_route) if isinstance(previous_route, dict) else None,
                                  "program_binding_policy": 1,
-                                 "program_bindings": {str((Path(s['dir']) / s['entry_file']).resolve()):
-                                     program_binding.capture(s['dir'], s['entry_file']) for s in snapshot}})
+                                 "program_bindings": program_bindings}
+        from . import map_item_launch
+        map_item = map_item_launch.initial_record(store, index, program_bindings)
+        if map_item is not None:
+            run_input["map_item_launch"] = map_item
+        _write_run_input(store, run_input)
         _write_index(store, index)
     return index
 
@@ -3617,11 +3742,50 @@ def init_run(cache_dir: str | Path, *, agent_dir: str | Path | None = None, regi
 # serve (next-node)
 # ---------------------------------------------------------------------------
 
+def _serve_terminal(store, index, entry_contracts, *, agent_ticket: str | None):
+    """Read the settled reply without entering active recovery or publishing receipts."""
+    if agent_ticket:
+        raise _ticket_error(index, "the terminal run", agent_ticket, None)
+    state = index["run_state"]
+    run_input = _read_run_input(store)
+    base = {"schema_version": 1, "run": {"trace_id": index["trace_id"], "state": state},
+            "program": _program_group(index), "schema_ref": "schemas/commit.v1.json",
+            "program_binding": {"status": 'NOT_LOADED' if run_input.get('program_binding_policy') else 'LEGACY_UNBOUND'}}
+    if entry_contracts is not None:
+        base["entry_contracts"] = entry_contracts
+    clear_gate = {"state": "CLEAR", "required": False, "source": "none", "kind": None,
+                  "prompt_text": None, "public_prompt": None, "advisory": False}
+    completed = state == "COMPLETED"
+
+    def public_ref(name):
+        return _ref(store, name) if store.exists_path(store.public_dir / name) else None
+
+    base.update({"node": None, "steps": [], "reserved": None, "topology": None, "input_authority": None, "budget": None,
+                 "gate": clear_gate, "resume": {"kind": "terminal_continuation", "source": index["run_termination"].get("kind")},
+                 "public_plan": None, "public_plan_ref": None, "final_answer": _final_answer_text(store) if completed else None,
+                 "final_answer_block": _final_block_text(store) if completed else None,
+                 "final_answer_ref": public_ref("final_answer.txt") if completed else None,
+                 "evidence_block": _evidence_block_text(store) if completed else None,
+                 "evidence_ref": public_ref("evidence.txt") if completed else None,
+                 "error_report": _error_report(store, index, persist=False) if not completed else None,
+                 "error_report_ref": public_ref("ended.txt") if not completed else None})
+    base.update(_terminal_delivery(store, index))
+    if report := _settled_confirmation_report(store, index, index["gate"]["question_id"]):
+        base["confirmation_failure_report"] = report
+    return base
+
+
 def serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: str | None = None, abandon_reason: str | None = None,
           session: str = "new") -> dict:
     """Deliver main's external contracts with the existing session-entry call."""
     initial_store=RunStore(cache_dir)
-    if initial_store.exists():program_guard.assert_run_version(initial_store.read_index())
+    from . import module_input_context, native_join_children, native_state_get
+    native_join_children.guard_child(initial_store)
+    if module_input_context.is_active() and not initial_store.exists():
+        raise EngineError('HOST_MODULE_INPUTS_SCOPE', 'The bound existing run is unavailable.')
+    index = initial_store.read_index() if initial_store.exists() else None
+    if index is not None:
+        program_guard.assert_run_version(index)
     entry = None
     if session == "new" and not agent_ticket:
         # Validate before _serve can mutate run state; continuations already have these texts.
@@ -3631,6 +3795,9 @@ def serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: st
             "quality_execution_contract": str(_contracts.text("entry.quality_execution_contract")),
             "loading_mode_contract": str(_contracts.text("entry.loading_mode_contract")),
         }
+    if (index is not None and index['run_state'] in TERMINAL_STATES
+            and not (module_input_context.is_active() or native_state_get.is_active())):
+        return _serve_terminal(initial_store, index, entry, agent_ticket=agent_ticket)
     try:
         return _serve(cache_dir, agent_ticket=agent_ticket, abandon=abandon, abandon_reason=abandon_reason,
                       session=session, entry_contracts=entry)
@@ -3656,6 +3823,22 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
     store = RunStore(cache_dir)
     with store.lock():
         index = store.read_index()
+        from . import module_input_context, native_serial_convergence, native_state_get
+        native_serial_convergence.guard_serve(store, index, agent_ticket=agent_ticket)
+        native_state_get.preflight(store, index, agent_ticket)
+        if module_input_context.is_active():
+            try:
+                scoped_program = _load_routed_program(_read_run_input(store)) if index.get('run_state') == 'RUNNING' else None
+                module_input_context.preflight(store, index, scoped_program, agent_ticket=agent_ticket)
+            except module_input_context.HostInputError as exc:
+                raise EngineError(exc.code, str(exc), field='module_inputs') from exc
+            except EngineError as exc:
+                if exc.code == 'PROGRAM_DRIFT_DETECTED':
+                    raise EngineError('HOST_MODULE_INPUTS_SCOPE', 'The author or program identity changed before input admission.',
+                                      field='module_inputs') from exc
+                raise
+        if index['run_state'] in TERMINAL_STATES:
+            return _serve_terminal(store, index, entry_contracts, agent_ticket=agent_ticket)
         # Problem 85 (docs/05SoulRun 90 §2, ledger decisions 181 and 183): an engine stop whose index write never landed
         # (dispatch_budget.pause()'s or program_guard.pause()'s) is installed as its writer would have, before anything reads
         # the run; any mismatch is left to _recover_orphan_cache.
@@ -3688,6 +3871,12 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
         if integrity_gate:
             return program_guard.reply(store, index, integrity_gate, publish=publish)
         program = _load_routed_program(run_input) if index['run_state'] not in TERMINAL_STATES else None
+        _refuse_exclusive_create(program)
+        owner = _require_confirmation_guard_host(store, index, program, run_input)
+        if owner is not None and index["run_state"] == "WAITING_USER":
+            _check_waiting_confirmation_guard(store, index, program=program)
+        elif owner is not None and index["run_state"] == "RUNNING":
+            _pending_gate_answer(store, index, index["current"]["name"], index["current"]["visit"])
         from . import dispatch_identity
         if dispatch_identity.recover_answer(store, index):
             index = store.read_index()
@@ -3699,6 +3888,8 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
                 index = store.read_index()
             else:
                 return dispatch_identity._publication(store, index, identity_gate, publish=publish)
+        if index['run_state'] in TERMINAL_STATES:
+            return _serve_terminal(store, index, entry_contracts, agent_ticket=agent_ticket)
         blocked_dispatch = dispatch_budget.record(store, index)
         if blocked_dispatch:
             return (dispatch_budget.served(store, index, blocked_dispatch) if publish else
@@ -3708,7 +3899,10 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
             if agent_ticket:
                 raise EngineError('HUMAN_INTERPRETATION_ACTOR_INVALID', 'The main executor must interpret this original before any dispatch resumes.')
             return _conditional_serve(store, index, pending)
+        if retry := _confirmation_retry_event(index):
+            _open_timed_retry(store, index, program, retry, agent_ticket)
         if index['run_state'] == 'RUNNING' and program:
+            _require_native_aisp_agent(index, program, _catalog_entry(index, index['current']['name']))
             reason = dispatch_budget.preflight(index, program, store=store)
             _, current_dispatch = _self_dispatch(index, _catalog_entry(index, index['current']['name']), index['current']['visit'])
             if reason in ('ORIGINAL_EXECUTOR_RESUME_UNAVAILABLE', 'DISPATCH_LIVENESS_UNKNOWN'):
@@ -3733,6 +3927,8 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
                 return dispatch_budget.pause(store, index, reason, publish=publish)
         if _recover_orphan_cache(store, index, run_input, program):
             _write_index(store, index)
+            if index['run_state'] in TERMINAL_STATES:
+                return _serve_terminal(store, index, entry_contracts, agent_ticket=agent_ticket)
             run_input = _read_run_input(store)
             program = _load_routed_program(run_input)
         if dispatch_scope.enabled(index) and index['run_state'] == 'RUNNING':
@@ -3768,8 +3964,17 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
                         from . import dispatch_publication
                         waiting['previous_dispatch_publication'] = dispatch_publication.previous(store, index, prev_ref)
                     return waiting
-        if index["run_state"] == "RUNNING" and _open_frames(store, index, program, agent_ticket=agent_ticket):
-            _write_index(store, index)
+        if index["run_state"] == "RUNNING":
+            opened = _open_frames(store, index, program, agent_ticket=agent_ticket, run_input=run_input)
+            if isinstance(opened, dict):
+                return opened
+            if opened:
+                _write_index(store, index)
+            if index["run_state"] in TERMINAL_STATES:
+                # This call settled the run; preserve its immediate terminal reply.
+                return _serve_terminal(store, index, entry_contracts, agent_ticket=None)
+        if index["run_state"] == "RUNNING":
+            _require_native_aisp_agent(index, program, _catalog_entry(index, index['current']['name']))
         state = index["run_state"]
         base = {"schema_version": 1, "run": {"trace_id": index["trace_id"], "state": state},
                 "program": _program_group(index), "schema_ref": "schemas/commit.v1.json",
@@ -3778,23 +3983,14 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
         if entry_contracts is not None:
             base["entry_contracts"] = entry_contracts
         clear_gate = {"state": "CLEAR", "required": False, "source": "none", "kind": None, "prompt_text": None, "public_prompt": None, "advisory": False}
-        if state in TERMINAL_STATES:
-            base.update({"node": None, "steps": [], "reserved": None, "topology": None, "input_authority": None, "budget": None,
-                         "gate": clear_gate, "resume": {"kind": "terminal_continuation", "source": index["run_termination"].get("kind")},
-                         "public_plan": None, "public_plan_ref": None, "final_answer": _final_answer_text(store) if state == "COMPLETED" else None,
-                         "final_answer_block": _final_block_text(store) if state == "COMPLETED" else None,   # alpha.23 R4
-                         "final_answer_ref": _ref(store, "final_answer.txt") if state == "COMPLETED" else None,   # alpha.27 R1
-                         "evidence_block": _evidence_block_text(store) if state == "COMPLETED" else None,
-                         "evidence_ref": _ref(store, "evidence.txt") if state == "COMPLETED" else None,
-                         "error_report": _error_report(store, index) if state != "COMPLETED" else None,
-                         "error_report_ref": _ref(store, "ended.txt") if state != "COMPLETED" else None})
-            base.update(_terminal_delivery(store, index))
-            return base
         if state == "WAITING_USER":
             gate = store.read_json(store.gate_path(index["gate"]["question_id"]))
+            if gate.get("untimed_wait_end") is True:
+                raise EngineError("CONFIRM_ORIGINAL_END_RECOVERY_REQUIRED","Finish the recorded original wait ending before serving.",field="question_id")
+            guarded = _check_confirmation_guard_record(store, index, gate, program=program)
             entry = _catalog_entry(index, index["current"]["name"])
             _, current_dispatch = _self_dispatch(index, entry, index['current']['visit'])
-            if publish and current_dispatch and current_dispatch.get('scope_root') and current_dispatch.get('paused_at') \
+            if not guarded and publish and current_dispatch and current_dispatch.get('scope_root') and current_dispatch.get('paused_at') \
                     and not (gate.get('program_drift') or gate.get('dispatch_block')) and _unshown_stop(store, index, gate):
                 return dispatch_identity.open_gate(store, index, business=gate)
             menu = gate.get('clarification_menu') or f"menu.{gate['question_id']}.txt"
@@ -3823,6 +4019,8 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
                 if owner and owner.get('scope_root'):
                     # Presentation only: retain the child's plans and accepted receipts before this gate.
                     base['dispatch'] = dispatch_scope.view(owner)
+            if guarded:
+                _verify_confirmation_guard(store, index, gate, program=program)
             return base
         entry = _catalog_entry(index, index["current"]["name"])
         visit = index["current"]["visit"]
@@ -3830,6 +4028,9 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
             reason = dispatch_budget.preflight(index, program, entry, store=store)
             if reason:
                 return dispatch_budget.pause(store, index, reason, publish=publish)
+        from . import map_first_dispatch
+        if map_first_dispatch.is_driver(program, entry):
+            return map_first_dispatch.publish_activation(store, index, program, entry, agent_ticket=agent_ticket)
         restored_payloads = program_guard.restored_payloads(store, index, entry['name'], visit)
         if restored_payloads:
             base['pending_payload_refs'] = restored_payloads
@@ -3853,6 +4054,12 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
         else:
             node_entry["serves"] = int(node_entry.get("serves") or 0) + 1
         gate_answer = _pending_gate_answer(store, index, entry["name"], visit)
+        confirmed_assertion = None
+        if node_entry.get("cache_sha256") and entry["kind"] == "business":
+            view = _view_for(program, entry)
+            if _confirmation_assertion_route(program, entry, view):
+                prior = _accepted_assertion_cache(store, index, entry, visit, node_entry)
+                confirmed_assertion = _resume_confirmation_assertion(store, index, view, prior, gate_answer)
         # doc 14 D7: a second next-node for the same occurrence without a gate answer is `re_serve` (formerly
         # `crash_reentry`, which named a host crash the engine cannot see: in cache/7 all ten were the main agent
         # re-reading the plan after a rejected commit or --help). The reply carries resume.serve_no.
@@ -3900,7 +4107,9 @@ def _serve(cache_dir: str | Path, *, agent_ticket: str | None = None, abandon: s
         hands_out_steps = bool(agent_ticket) or not (dispatch and (dispatch.get("required") or dispatch.get("wait")))   # alpha.106 (doc 265 E3)
         _write_index(store, index)
         reply = _build_reply(store, index, run_input, program, entry, visit, resume_kind, gate_answer, mode=mode, dispatch=dispatch,
-                             write_plan=not (dispatch and dispatch.get("wait")), sub_agent=bool(agent_ticket))
+                             write_plan=not (dispatch and dispatch.get("wait")), sub_agent=bool(agent_ticket),
+                             observe_reference=hands_out_steps,
+                             confirmed_assertion_binding=confirmed_assertion["binding"] if confirmed_assertion else None)
         if dispatch and dispatch.get("required") and not agent_ticket:
             reply["steps"] = []   # the steps are the sub-agent's: the main agent only spawns it
             if dispatch_scope.enabled(index):
@@ -4189,24 +4398,49 @@ def _prev_dispatched_block_ref(store: RunStore, index: dict) -> str | None:
     return _ref(store, name) if (store.public_dir / name).is_file() else None
 
 
-def _open_frames(store: RunStore, index: dict, program, *, agent_ticket=None) -> bool:
+def _open_frames(store: RunStore, index: dict, program, *, agent_ticket=None, run_input=None) -> bool | dict:
     """At the cursor, open the module sub-graph of a module node (doc 05 §4.2): push a frame, plan the
     sub-graph's entry node as the current node. Repeats while the new current node is itself a module
-    node (unlimited depth). Returns True when the index changed."""
+    node (unlimited depth). Returns True when the caller needs to persist changes."""
     changed = False
+    settled_native = set()
     while index["run_state"] == "RUNNING":
         entry = _catalog_entry(index, index["current"]["name"])
         if not entry or entry["kind"] == "engine" or program is None:
             break
+        if entry["name"] in settled_native:
+            raise EngineError("MODULE_NATIVE_FAILURE_CYCLE", "The same failed native caller was reached again.")
+        if _native_aisp_agent_unavailable(index, program, entry):
+            break
         visit = index["current"]["visit"]
+        key = _node_key(entry["name"], visit)
+        if index["nodes"].get(key, {}).get("module"):
+            parent_fault = _closed_function_first_use_fault(store, index, program, entry)
+            if parent_fault:
+                _fail_external_module(store, index, run_input, program, entry, _view_for(program, entry),
+                                      parent_fault, agent_ticket)
+                settled_native.add(entry["name"])
+                changed = False  # The native failure commit made this cursor durable.
+                continue
+            break  # CLOSED: the module node's own steps are served now
+        view = _view_for(program, entry)
+        if view.get("external_confirmation_syntax_failure"):
+            if changed:
+                _write_index(store, index)
+            _fail_external_function(store, index, run_input, program, entry, agent_ticket)
+            continue
+        if view["nested_module_unavailable"]:
+            reason = (f"MODULE_CROSS_PROGRAM_UNSUPPORTED: {entry['name']} requires "
+                      f"nested AIAP {view['nested_module_unavailable']!r}")
+            close_dispatch_tickets(store, index, reason)
+            _terminate(index, kind="fatal", by="engine", reason=reason)
+            return True
         scope = dispatch_scope.pending_root(index, entry, visit) if dispatch_scope.enabled(index) else None
         if scope and scope['scope_root'] != dict(node=entry['name'], visit=visit) and dispatch_budget.pool(program, entry) == 'independent':
             break
-        node_entry = index["nodes"].setdefault(_node_key(entry["name"], visit), RunStore.new_node_entry(visit))
-        if node_entry.get("module"):
-            break  # CLOSED: the module node's own steps are served now
-        view = _view_for(program, entry)
-        if view["module_unresolved"]:
+        node_entry = index["nodes"].setdefault(key, RunStore.new_node_entry(visit))
+        unresolved = view["unresolved_native_call"]
+        if view["module_unresolved"] and not unresolved:
             code = "MODULE_UNRESOLVED_INLINE"
             if not any(a["node"] == entry["name"] and a["code"] == code for a in index["anomalies_summary"]):
                 index["anomalies_summary"].append({"node": entry["name"], "code": code,
@@ -4223,19 +4457,343 @@ def _open_frames(store: RunStore, index: dict, program, *, agent_ticket=None) ->
                 and _dispatch_policy(index) == DISPATCH_POLICY_NODE and dispatch_scope.is_main(index, entry) \
                 and _declared_mode(program, entry) == 'agent' and not scope:
             break
-        if not module or not module.get("entry_node"):
+        if not unresolved and (not module or not module.get("entry_node")):
             break
         from . import module_order
-        if module_order.pending(index, entry, visit, module_order.boundary(program, entry, view)):
-            changed = module_order.capture_cache(store, index, program, entry, visit, view) or changed
+        order = module_order.boundary(program, entry, view)
+        if module_order.pending(index, entry, visit, order):
+            if not order.get('bound'):
+                changed = module_order.capture_cache(store, index, program, entry, visit, view) or changed
             break
+        failure = _native_module_failure(program, entry, view)
+        if failure is not None:
+            if changed:
+                # Record the already opened, valid enclosing frame before binding this commit.
+                _write_index(store, index)
+            if run_input is None:
+                run_input = _read_run_input(store)
+            landed = _fail_external_module(store, index, run_input, program, entry, view, failure, agent_ticket)
+            dispatch = landed.get("dispatch") or {}
+            if dispatch.get("closed"):
+                # The next occurrence belongs to the main owner, never this closed Agent.
+                return dict(schema_version=1, run=dict(trace_id=index["trace_id"], state=index["run_state"]),
+                            node=dict(name=entry["name"], kind=entry["kind"], visit=visit),
+                            steps=[], dispatch=dispatch, public_block_ref=landed.get("public_block_ref"),
+                            native_transition=dict(status="FAIL", cache_sha256=landed["cache_sha256"]))
+            settled_native.add(entry["name"])
+            changed = False  # Re-read the selected handler before offering its steps.
+            continue
         stuck = _recursion_without_progress(index, module)
         if stuck:
             _terminate(index, kind="fatal", by="engine", reason=f"MODULE_RECURSION_NO_PROGRESS: {stuck}")
             return True
         _open_frame(store, index, entry, visit, node_entry, module)
+        opened = index['call_stack'][-1]
+        bound = module.get('bound_call')
+        if bound and bound['terminals'].get(module['entry_node']) is False:
+            _close_frame(store, index, opened, status='PASS', reason=None, terminal=module['entry_node'])
         changed = True
     return changed
+
+
+_MODULE_METADATA_ERROR = "module_metadata_invalid"
+
+
+def _external_function_first_use_fault(store, index, program, entry):
+    frame = _frame_of(index, entry)
+    view = _view_for(program, entry)
+    failure = (view or {}).get("external_confirmation_syntax_failure")
+    if (not failure or not frame or index["call_stack"] != [frame] or frame.get("call_binding")
+            or not _read_run_input(store).get("program_binding_policy")):
+        return None
+    parent = _catalog_entry(index, frame["parent"])
+    if parent is None or parent["kind"] != "business":
+        return None
+    parent_view = _view_for(program, parent)
+    module = (parent_view or {}).get("module") or {}
+    steps = (parent_view or {}).get("steps") or []
+    if (len(steps) != 1
+            or not _native_failure_call_matches(steps[0], module.get("target") or "")
+            or (module.get("doc"), module.get("task")) != (failure["document"], failure["task"])
+            or parent_view["gate_sources"] or any(name in parent_view["reserved"]
+                                                 for name in ("output_mapping", "retry_policy", "execute_mode"))):
+        return None
+    result = dict(failure, occurrence=entry["name"], visit=index["current"]["visit"],
+                  parent=parent["name"], parent_visit=frame["parent_visit"])
+    if program.execution_loading_mode == "node":
+        if (parent["depth"] != 0 or parent.get("task") != "main" or not dispatch_scope.is_main(index, parent)
+                or (index["nodes"].get(_node_key(entry["name"], result["visit"])) or {}).get("dispatch")):
+            return None
+        owner = _native_node_inline_owner_receipt(store, index, program, parent, frame["parent_visit"])
+        if not owner:
+            return None
+        result["original_inline"] = owner
+    return result
+
+
+def _fail_external_function(store, index, run_input, program, entry, agent_ticket):
+    fault = _external_function_first_use_fault(store, index, program, entry)
+    if not fault or agent_ticket:
+        raise EngineError("EXTERNAL_FUNCTION_FIRST_USE_UNAVAILABLE", "The original external function failure route is unproven.")
+    payload, _ = _payload_skeleton(entry["name"], [])
+    payload.update(status="FAIL", output={}, error_type=_MODULE_METADATA_ERROR,
+                   user_summary="The external function has invalid confirmation syntax.",
+                   explain="The engine rejected the function before offering any of its steps.")
+    from . import write_observation
+    text = dumps(payload)
+    with write_observation.suboperation("node_commit", store.cache_dir):
+        write_observation.bind_request(node=entry["name"], agent_ticket=None, interpretation=False,
+                                       payload_text=text, native_function_failure=fault)
+        return _commit_locked(store, index, run_input, program, entry["name"], text, function_use_failure=fault)
+
+
+def _closed_function_first_use_fault(store, index, program, entry):
+    visit = index["current"]["visit"]
+    module = (index["nodes"].get(_node_key(entry["name"], visit)) or {}).get("module") or {}
+    if module.get("state") != "CLOSED" or module.get("status") != "FAIL" or not index.get("completed"):
+        return None
+    last = index["completed"][-1]
+    child = _catalog_entry(index, last["name"])
+    if not child or child.get("parent") != entry["name"]:
+        return None
+    diagnosed = _view_for(program, child).get("external_confirmation_syntax_failure")
+    if not diagnosed:
+        return None
+    node_state = index["nodes"][_node_key(last["name"], last["visit"])]
+    cache_path = _cache_path_for(store, index, child, last["visit"])
+    raw = store.read_bytes(cache_path)
+    if sha256_bytes(raw) != node_state["cache_sha256"]:
+        raise EngineError("EXTERNAL_FUNCTION_FIRST_USE_UNAVAILABLE", "The original failed occurrence bytes differ.")
+    row = strict_loads(raw.decode("utf-8"))
+    fault = row["machine"].get("function_use_failure")
+    expected = dict(diagnosed, occurrence=last["name"], visit=last["visit"],
+                    parent=entry["name"], parent_visit=visit)
+    if program.execution_loading_mode == "node":
+        owner = _native_node_inline_loader_owner(store, index, program, entry, visit)
+        if not owner:
+            raise EngineError("EXTERNAL_FUNCTION_FIRST_USE_UNAVAILABLE", "The original inline caller could not be verified.")
+        expected["original_inline"] = owner
+    if (not fault or fault != expected or row["payload"]["status"] != "FAIL" or row["payload"]["output"] != {}
+            or row["machine"]["trace_id"] != index["trace_id"] or node_state["parent_visit"] != visit):
+        raise EngineError("EXTERNAL_FUNCTION_FIRST_USE_UNAVAILABLE", "The original failed occurrence proof differs.")
+    return dict(diagnosed, function_use=dict(occurrence=last["name"], visit=last["visit"],
+                                             cache_sha256=node_state["cache_sha256"]))
+
+
+def _external_document_failure(program, entry, view) -> dict | None:
+    module = view.get("module")
+    caller_document = entry.get("doc") or program.entry_file
+    if (not module or module["doc"] == caller_document or program.aisp_entry is not None
+            or program.docs[caller_document].system.get("protocol") != "AISOP V1.0.0"):
+        return None
+    target = program.docs[module["doc"]]
+    if target.system.get("protocol") != "AISOP V1.0.0":
+        return None
+    problems = aisop_parse.validate_document(target.doc)
+    if "LOADING_MODE_TYPE_INVALID" in problems:
+        diagnostic = "LOADING_MODE_TYPE_INVALID"  # Preserve the existing L丙 failure precedence and scope.
+    else:
+        name = module.get("target") or ""
+        calls = [step for step in view["steps"] if step.get("sub_task")]
+        if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                or module["doc"] != f"{name}.aisop.json" or module["task"] != "main"
+                or len(calls) != 1 or calls[0]["text"].strip() != f"RUN aisop.{name}"):
+            return None
+        # The call reaches only main. Entry admission still validates every task.
+        diagnostic = next((problem for problem in problems
+                           if problem not in program_loader.SOFT_STRUCTURE_PROBLEMS
+                           and (not problem.startswith("TASK_") or problem.partition(":")[2] == "main")), None)
+        if diagnostic is None:
+            return None
+    return {
+        "diagnostic": diagnostic, "document": target.name,
+        "source_sha256": target.source_sha256, "task": module["task"],
+    }
+
+
+def _native_module_failure(program, entry, view):
+    if not view:
+        return None
+    unresolved = view.get("unresolved_native_call")
+    if unresolved:
+        result = {key: unresolved[key] for key in ("diagnostic", "document", "source_sha256", "task")}
+        if "unreadable_identity" in unresolved:
+            result["unreadable_identity"] = unresolved["unreadable_identity"]
+        return result
+    return _external_document_failure(program, entry, view)
+
+
+def _native_module_failure_error(failure):
+    if failure["diagnostic"] in {"EXTERNAL_TARGET_ABSENT", "EXTERNAL_TASK_ABSENT"}:
+        return "subgraph_not_found"
+    if failure["diagnostic"] == "EXTERNAL_TARGET_INITIALLY_UNREADABLE":
+        return "module_target_unreadable"
+    return _MODULE_METADATA_ERROR
+
+
+def _native_failure_call_matches(call, target):
+    return (call.get("sub_task") == target and call["text"].strip() == f"RUN aisop.{target}"
+            or program_loader.exact_named_external_step(call, target))
+
+
+def _native_module_failure_steps(store, index, program, entry, view, visit):
+    """Verify the ordinary accepted prefix of a standalone inline call."""
+    from . import module_order
+
+    served = _served_steps(entry, program)
+    keys = [step["key"] for step in served]
+    plan = module_order.boundary(program, entry, view)
+    if not plan or plan.get("bound") or plan["within_step"]:
+        raise EngineError("MODULE_METADATA_ROUTE_UNAVAILABLE", "No standalone native caller step.")
+    target = (view.get("unresolved_native_call") or view["module"])["target"]
+    call = next(step for step in view["steps"] if step["key"] == plan["call_step"])
+    if not _native_failure_call_matches(call, target):
+        raise EngineError("MODULE_METADATA_ROUTE_UNAVAILABLE", "No standalone native caller step.")
+    if any(step.get("sys") for step in served if step["key"] not in (*plan["pre_steps"], call["key"])):
+        raise EngineError("MODULE_METADATA_ROUTE_UNAVAILABLE", "Only ordinary post-work is supported.")
+    if any(step["key"] != call["key"] and step.get("sub_task") for step in served):
+        raise EngineError("MODULE_METADATA_ROUTE_UNAVAILABLE", "Multiple call steps are unsupported.")
+
+    saved = module_order.prefix_record(store, index, entry, visit)
+    if not plan["needs_prefix"] and saved is None:
+        if store.exists_path(_cache_path_for(store, index, entry, visit)):
+            raise EngineError("MODULE_METADATA_RECOVERY_UNPROVEN", "An interrupted module failure cache cannot be replayed.")
+        return call["key"], dict(done=[], remaining=keys, not_applicable=[]), None
+    expected = dict(state="ACCEPTED", pre_steps=plan["pre_steps"], call_step=call["key"], within_step=False)
+    if not plan["needs_prefix"] or not saved:
+        raise EngineError("MODULE_METADATA_ROUTE_UNAVAILABLE", "No accepted native caller prefix.")
+    cache, accepted = saved
+    node_entry = index["nodes"][_node_key(entry["name"], visit)]
+    done = plan["pre_steps"]
+    steps = dict(done=done, remaining=[key for key in keys if key not in done], not_applicable=[])
+    prefix = accepted["payload"]
+    retained_steps = prefix["steps"]
+    same_partition = all(sorted(retained_steps[group]) == sorted(steps[group]) for group in steps)
+    if (cache is not accepted or cache["continuations"] or cache.get("gate")
+            or accepted.get("gate_answer") or cache["node"] != entry["name"] or cache["visit"] != visit
+            or node_entry["status"] != "ACTIVE" or node_entry["module_prefix"] != expected
+            or accepted["machine"].get("module_prefix") != expected
+            or accepted["machine"]["trace_id"] != index["trace_id"]
+            or accepted["machine"].get("assertion_failed") or prefix["node"] != entry["name"]
+            or prefix["status"] != "PARTIAL" or not same_partition
+            or (prefix.get("module_control") or {}).get("action") != "enter"):
+        raise EngineError("MODULE_PREFIX_INVALID", "Native failure needs the original accepted prefix for this visit.")
+    return call["key"], steps, node_entry["cache_sha256"]
+
+
+def _native_loader_owner(store, index, entry, visit, ticket):
+    """Bind this loader failure to the live original dispatch and host start."""
+    if not dispatch_scope.enabled(index) or not ticket:
+        raise EngineError("MODULE_METADATA_AGENT_UNVERIFIED", "Require the original dispatch ticket.")
+    _, owner = _self_dispatch(index, entry, visit)
+    if (not owner or owner.get("ticket") != ticket or owner.get("state") != "CLAIMED"
+            or owner.get("paused_at") or owner.get("exit_evidence") or not owner.get("scope_root")
+            or owner.get("reason") != "fresh"):
+        raise EngineError("MODULE_METADATA_AGENT_UNVERIFIED", "Require the live original Agent claim.")
+    path = store.cache_dir / f"_dispatch_start.{ticket}.json"
+    reader = aisp_entry._read_windows if os.name == "nt" else aisp_entry._read_posix
+    try:
+        raw = reader(store.cache_dir, aisp_entry._components(path.name), 64 * 1024)
+        start = strict_loads(raw.decode("utf-8"))
+    except (aisp_entry.AispEntryError, OSError, ValueError, RecursionError) as exc:
+        raise EngineError("MODULE_METADATA_AGENT_UNVERIFIED", "Require a readable original host start receipt.") from exc
+    if (not isinstance(start, dict) or start.get("source") != "host_synchronous_agent_event" or start.get("ticket") != ticket
+            or start.get("trace_id") != index["trace_id"]
+            or start.get("bootstrap_sha256") != owner.get("bootstrap_sha256")
+            or not all(type(start.get(key)) is str and start[key] for key in ("session_id", "tool_call_id", "event_id"))):
+        raise EngineError("MODULE_METADATA_AGENT_UNVERIFIED", "The original host start receipt differs.")
+    return dict(ticket=ticket, scope_root=dict(owner["scope_root"]),
+                claim_at=owner["claimed_at"], start_sha256=sha256_bytes(raw))
+
+
+def _native_node_inline_loader_owner(store, index, program, entry, visit):
+    """Prove an entry-file root caller has the actual inline node-mode owner."""
+    if (index['run_state'] != 'RUNNING' or index['current'] != {'name': entry['name'], 'visit': visit}
+            or entry['kind'] != 'business' or entry['depth'] != 0 or entry.get('task') != 'main' or index['call_stack']
+            or not dispatch_scope.is_main(index, entry)):
+        return None
+    return _native_node_inline_owner_receipt(store, index, program, entry, visit)
+
+
+def _native_node_inline_owner_receipt(store, index, program, entry, visit):
+    if (program.loading_mode != 'node' or program.execution_loading_mode != 'node'
+            or index["program"].get("execution_loading_mode") != "node"
+            or _dispatch_policy(index) != DISPATCH_POLICY_NODE or not dispatch_scope.enabled(index)):
+        return None
+    state = index['nodes'].get(_node_key(entry['name'], visit)) or {}
+    if (state.get('dispatch') or _self_dispatch(index, entry, visit)[1]
+            or _executor_mode(index, program, entry, visit) != {'declared': 'inline', 'effective': 'inline', 'downgrade': None}):
+        return None
+    run_input = _read_run_input(store)
+    routed = run_input.get('routed') or {}
+    if (routed.get('execution_loading_mode') != 'node' or routed.get('entry_file') != program.entry_file
+            or not run_input.get('program_binding_policy')):
+        return None
+    source = Path(index['program']['entry_path']).resolve()
+    if source != (Path(routed['dir']) / program.entry_file).resolve():
+        return None
+    binding = (run_input.get('program_bindings') or {}).get(str(source)) or {}
+    file = (binding.get('files') or {}).get(program.entry_file) or {}
+    if file.get('sha256') != program.entry.source_sha256:
+        return None
+    return {'execution_loading_mode': 'node', 'effective_mode': 'inline', 'node': entry['name'], 'visit': visit,
+            'program_sha256': program.entry.source_sha256, 'engine_build_sha256': index['engine_build_sha256']}
+
+
+
+def _fail_external_module(store, index, run_input, program, entry, view, failure, agent_ticket):
+    frame = _frame_of(index, entry)
+    scoped = ((entry["kind"] == "business" and entry["depth"] == 0 and not index["call_stack"])
+              or (entry["kind"] == "sub" and frame is not None and frame is index["call_stack"][-1]
+                  and not frame.get("call_binding")))
+    inline = (agent_ticket is None and program.execution_loading_mode == "normal"
+              and _declared_mode(program, entry) != "agent")
+    agent = agent_ticket is not None and program.execution_loading_mode == "node"
+    visit = index['current']['visit']
+    indexed_mode = index['program'].get('execution_loading_mode')
+    inline_owner = (_native_node_inline_loader_owner(store, index, program, entry, visit)
+                    if agent_ticket is None and program.execution_loading_mode == 'node' else None)
+    if (not scoped or not (inline or inline_owner or agent)
+            or indexed_mode in ('node', 'normal') and indexed_mode != program.execution_loading_mode
+            or _gate_summary(view["gate_sources"])["source"] != "none"
+            or "output_mapping" in view["reserved"]
+            or "retry_policy" in view["reserved"] or (view["module"] or {}).get("bound_call")
+            or confirmation_guard.declaration(program) is not None):
+        raise EngineError("MODULE_METADATA_ROUTE_UNAVAILABLE", "No compatible native caller failure route.")
+    name = entry["name"]
+    call, steps, prefix_sha = _native_module_failure_steps(store, index, program, entry, view, visit)
+    payload, _ = _payload_skeleton(name, [])
+    payload.update(
+        status="FAIL", output={}, error_type=_native_module_failure_error(failure),
+        user_summary={
+            "EXTERNAL_TARGET_ABSENT": "The called file could not be located.",
+            "EXTERNAL_TASK_ABSENT": "The selected graph could not be located.",
+            "EXTERNAL_TARGET_INITIALLY_UNREADABLE": "The called file was unreadable when the run was bound.",
+            "LOADING_MODE_TYPE_INVALID": "The called file has an invalid loading mode.",
+        }.get(failure["diagnostic"], "The called file has invalid program structure."),
+        explain=("The engine stopped before executing the invalid external function." if failure.get("function_use")
+                 else "The engine stopped before entering the called file."),
+        steps=steps,
+    )
+    failure = dict(failure, caller_document=entry.get("doc") or program.entry_file,
+                   caller_task=entry.get("task") or "main", caller_node=name, caller_visit=visit,
+                   caller_step=call)
+    if prefix_sha is not None:
+        failure["prefix_cache_sha256"] = prefix_sha
+    if inline_owner is not None:
+        failure['original_inline'] = inline_owner
+    if agent:
+        # First delivery can acquire the ISSUED ticket and settle in one call.
+        # Keep the native claim durable even if the host start is missing.
+        _write_index(store, index)
+        failure["original_agent"] = _native_loader_owner(store, index, entry, visit, agent_ticket)
+    from . import write_observation
+    text = dumps(payload)
+    with write_observation.suboperation("node_commit", store.cache_dir):
+        write_observation.bind_request(node=name, agent_ticket=agent_ticket, interpretation=False,
+                                       payload_text=text, native_module_failure=failure)
+        return _commit_locked(store, index, run_input, program, name, text, agent_ticket,
+                              module_load_failure=failure)
 
 
 def _recursion_without_progress(index: dict, module: dict) -> str | None:
@@ -4257,10 +4815,15 @@ def _open_frame(store: RunStore, index: dict, entry: dict, visit: int, node_entr
     dir_rel = RunStore.frame_dir_rel(parent_id)
     frame = {"parent": parent_id, "parent_visit": visit, "doc": module["doc"], "task": module["task"], "ns": module["ns"],
              "dir": dir_rel, "entered_at": now, "order": 0}
+    if module.get('bound_call'):
+        from . import module_completion
+        frame['call_binding'] = module_completion.bind_call(store, index, frame, **module['bound_call'])
     index["call_stack"].append(frame)
     node_entry["module"] = {"state": "OPEN", "doc": module["doc"], "task": module["task"], "ns": module["ns"], "dir": dir_rel,
                             "entry_node": module["entry_node"], "opened_at": now, "closed_at": None, "status": None,
                             "sub_count": 0, "status_counts": {}, "max_depth": depth, "manifest_sha256": None}
+    if frame.get('call_binding'):
+        node_entry['module']['call_binding'] = frame['call_binding']
     first = program_loader.sub_entry(parent_id, depth, module["doc"], module["task"], module["ns"], module["entry_node"], entry["ordinal"] + 1)
     _splice(index, entry["ordinal"], [first])
     _set_current(index, first["name"], parent=parent_id, parent_visit=visit, depth=depth, order=0)
@@ -4297,10 +4860,19 @@ def _update_manifest(store: RunStore, index: dict, frame: dict, *, state: str = 
     return store.write_json(store.manifest_path(frame["parent"]), manifest)
 
 
-def _close_frame(store: RunStore, index: dict, frame: dict, *, status: str | None, reason: str | None, closed_at=None) -> None:
+def _close_frame(store: RunStore, index: dict, frame: dict, *, status: str | None, reason: str | None, closed_at=None,
+                 terminal=None, terminal_visit=None, recovered=False) -> None:
     """The sub-graph reached its end node (or failed without a handler): pop the frame, finalise the manifest,
     hand the cursor back to the module node whose own steps are served next (doc 05 §4.2)."""
     now = closed_at or now_iso()
+    completion_pin = None
+    if frame.get('call_binding'):
+        from . import module_completion
+        try:
+            completion_pin = module_completion.seal_locked(store, index, frame['call_binding'], status,
+                terminal=terminal, terminal_visit=terminal_visit, recover=recovered)
+        except module_completion.CompletionError as exc:
+            raise EngineError('BOUND_RUN_RECEIPT_INVALID', str(exc)) from exc
     if index["call_stack"] and index["call_stack"][-1] is frame:
         index["call_stack"].pop()
     else:
@@ -4318,6 +4890,8 @@ def _close_frame(store: RunStore, index: dict, frame: dict, *, status: str | Non
     sha = _update_manifest(store, index, frame, state="CLOSED", status=status, closed_at=now)
     pentry["module"].update({"state": "CLOSED", "closed_at": now, "status": status, "sub_count": len(children),
                              "status_counts": counts, "max_depth": max_depth, "manifest_sha256": sha})
+    if completion_pin:
+        pentry['module']['completion_sha256'] = completion_pin
     pentry["ready_at"] = now      # the module node's own work starts now; the sub-graph's time is in the manifest
     pentry["status"] = "ACTIVE"
     index["current"] = {"name": frame["parent"], "visit": frame["parent_visit"]}
@@ -4454,7 +5028,7 @@ def _final_block_text(store: RunStore) -> str | None:
         return None
 
 
-def _error_report(store: RunStore, index: dict) -> str:
+def _error_report(store: RunStore, index: dict, *, persist: bool = True) -> str:
     """alpha.25 (doc 47 item 1): the run-ended report carries the rejected gate (question + options + answer) and the
     stopped node's landed User Message / Report; both are read back from the run store, never from the model."""
     ended_path = store.public_dir / 'ended.txt'
@@ -4495,7 +5069,7 @@ def _error_report(store: RunStore, index: dict) -> str:
     if facts is not None and not (store.public_dir / 'ended.txt').exists():
         evidence_path = store.cache_dir / '_terminal_facts.json'
         try:
-            if not store.exists_path(evidence_path):
+            if persist and not store.exists_path(evidence_path):
                 store.write_json(evidence_path, facts)
             if store.read_json(evidence_path) == facts:
                 facts = dict(facts, evidence_ref=str(evidence_path))
@@ -4507,7 +5081,7 @@ def _error_report(store: RunStore, index: dict) -> str:
                                      terminal_facts=facts, compact=bool(runtime_identity.revision_match(index.get('engine_version', ''))
                                          and int(runtime_identity.revision_match(index.get('engine_version', ''))[1]) >= 135))
     try:   # alpha.27 R1: the run-ended report is a public file too, so the model can deliver it by reference
-        if not (store.public_dir / "ended.txt").exists():
+        if persist and not (store.public_dir / "ended.txt").exists():
             store.write_public("ended.txt", text)
     except Exception:  # noqa: BLE001 - the terminal reply must never fail on the side file
         pass
@@ -4610,6 +5184,29 @@ def _pause_block_text(store: RunStore, qid: str) -> str | None:
     return None
 
 
+def _native_confirmation_binding(record: dict) -> dict | None:
+    window = record.get("confirmation_window")
+    selection = window or record.get("untimed_selection") or {}
+    if not selection.get("store") or record.get("resolution_kind") != "chosen":
+        return None
+    binding = selection.get("selection_binding")
+    expected = (selection.get("native_labels") or {}).get(record.get("chosen_intent"))
+    if window is not None:
+        ready = (window.get("terminal_reason") is None
+                 and all(window.get(key) is not None for key in ("start_ns", "decision_ns", "deadline_ns"))
+                 and int(window["start_ns"]) <= int(window["decision_ns"]) < int(window["deadline_ns"]))
+    else:
+        wait = record.get("untimed_confirmation") or {}
+        ready = (bool(wait.get("ready_at") and record.get("delivered_at") and record.get("answered_at"))
+                 and wait.get("step") == selection["step"] and wait.get("terminal_reason") is None)
+    if (type(expected) is not str or expected != record.get("chosen_label")
+            or binding != {"name": selection["store"], "value": expected, "step": selection["step"]}
+            or not ready):
+        raise EngineError("HUMAN_REPLY_BINDING_INVALID",
+                          "The current confirmation binding disagrees with the original native choice.")
+    return dict(binding)
+
+
 def _pending_gate_answer(store: RunStore, index: dict, node: str, visit: int) -> dict | None:
     """The latest answered, not yet consumed gate of this node occurrence (same_occurrence resume)."""
     for h in reversed(index["gate"]["history"]):
@@ -4624,7 +5221,14 @@ def _pending_gate_answer(store: RunStore, index: dict, node: str, visit: int) ->
                        ("question_id", "node", "resolution_kind", "answered_at")):
                     raise EngineError("HUMAN_REPLY_BINDING_INVALID",
                                       "Gate answer disagrees with this run's accepted question history; do not borrow or invent an answer.")
+                _check_confirmation_guard_record(store, index, rec)
+                native_binding = _native_confirmation_binding(rec)
+                if rec.get("kind") in {"input", "select"} or rec.get("native_input") is not None:
+                    from . import native_input
+                    if rec.get("native_input") is not None or native_input.has_authored_receipt(store, h["question_id"]):
+                        native_binding = native_input.binding(store, index, rec)
                 return {"question_id": h["question_id"], "resolution_kind": h["resolution_kind"],
+                        **({"native_confirmation_binding": native_binding} if native_binding else {}),
                         "answer_text": rec.get("answer_text"), "chosen_intent": rec.get("chosen_intent"),
                         "node": node, "visit": visit,
                         "answered_at": rec["answered_at"], "answered_by": rec.get("answered_by"),
@@ -4747,6 +5351,8 @@ def _conditional_serve(store, index, rec):
 def interpret_human_reply(cache_dir, payload_text, *, node=None):
     """Only validates an interpretation. Never commits business work or grants tool execution authority."""
     store = RunStore(cache_dir)
+    from . import native_join_children
+    native_join_children.guard_child(store)
     with store.lock():
         index = store.read_index()
         program_guard.assert_run_version(index)
@@ -4905,7 +5511,9 @@ def _public_reference_cache(store: RunStore, index: dict, name: str, visit: int)
 def _public_reference_caches(store: RunStore, index: dict) -> list[dict]:
     """Closing may quote accepted public pauses, never treat them as executed inputs."""
     if store is None or (index.get('current') or {}).get('name') not in (*ACCOUNTING_NODES, *ANSWER_NODES, LEGACY_SUMMARY):
-        return _prev_business_caches(store, index)
+        from . import module_order
+        return [cache for cache in _prev_business_caches(store, index)
+                if module_order.business_input_visible(index, cache['node'], cache['visit'])]
     found = []
     for key in index.get('nodes', {}):
         name, _, suffix = key.partition('@')
@@ -5057,6 +5665,8 @@ def _input_refs(store, index, caches) -> list[dict]:
             refs[-1]['source_support'] = evidence_views.source_support_preview(rows[0], token)
         machine = (cache.get('continuations') or [cache])[-1].get('machine') or {}
         state = index['nodes'][_node_key(cache['node'], cache['visit'])]
+        if state.get('status') == 'FAILED' and machine.get('output_mapping_error'):
+            refs[-1]['output_mapping_error_read'] = {'ref': token, 'field': 'output_mapping_error'}
         review = machine.get('review_binding') or (state.get('dispatch') or {}).get('review_binding')
         root = (machine.get('dispatch') or {}).get('scope_root')
         if review and root == dict(node=cache['node'], visit=cache['visit']):
@@ -5073,6 +5683,7 @@ def _input_refs(store, index, caches) -> list[dict]:
 
 def _read_input_authority(store, agent_ticket):
     index = store.read_index()
+    program_guard.assert_run_version(index)
     if index["run_state"] != "RUNNING":
         raise EngineError("INPUT_REF_INVALID", "input reads require a running, current occurrence")
     entry = _catalog_entry(index, index["current"]["name"])
@@ -5108,9 +5719,11 @@ def list_inputs(cache_dir, *, offset=0, limit=8, agent_ticket=None) -> dict:
 
 def read_input(cache_dir, ref, *, field="output", offset=0, limit=16384, agent_ticket=None, deref=True, path=None) -> dict:
     """Resolve one engine-projected identity, not a caller-supplied filesystem path."""
-    if field not in ("output", "vars", "user_summary", "user_messages", "source_support") or type(offset) is not int or offset < 0 \
+    machine_fields = ("source_support", "output_mapping_error")
+    if field not in ("output", "vars", "user_summary", "user_messages", *machine_fields) or type(offset) is not int or offset < 0 \
             or type(limit) is not int or not 1 <= limit <= 65536:
-        raise EngineError("INPUT_REF_INVALID", "field must be output|vars|user_summary|user_messages|source_support; offset >= 0; limit 1..65536")
+        raise EngineError("INPUT_REF_INVALID",
+                          "field must be output|vars|user_summary|user_messages|source_support|output_mapping_error; offset >= 0; limit 1..65536")
     selection = path
     if selection is not None and (not isinstance(selection, str) or len(selection) > 2048 or not re.fullmatch(
             r'(?:[^.\[\]]+|\[[0-9]+\])(?:\.[^.\[\]]+|\[[0-9]+\])*', selection)):
@@ -5148,6 +5761,8 @@ def read_input(cache_dir, ref, *, field="output", offset=0, limit=16384, agent_t
                                                for c in index["completed"]) or public_source is not None or
             module_order.input_allowed(index, identity.get('node'), identity.get('visit'))):
         raise EngineError("INPUT_REF_INVALID", "source is not a committed occurrence")
+    if not module_order.business_input_visible(index, identity.get('node'), identity.get('visit')):
+        raise EngineError('INPUT_REF_INVALID', 'source is outside the current business scope')
     entry = _catalog_entry(index, identity["node"])
     if not entry or entry["kind"] not in ("business", "sub"):
         raise EngineError("INPUT_REF_INVALID", "source is not an authorized business input")
@@ -5195,7 +5810,7 @@ def read_input(cache_dir, ref, *, field="output", offset=0, limit=16384, agent_t
             status=index['nodes'][_node_key(cache['node'], cache['visit'])].get('status'),
             order=next((n for n, row in enumerate(index['completed'], 1)
                 if row['name'] == cache['node'] and row['visit'] == cache['visit']), None))
-    owner = machine if field == 'source_support' else payload
+    owner = machine if field in machine_fields else payload
     value = owner.get(field)
     if selection is not None:
         # Only expand addresses encountered along this path, not unrelated report/ledger siblings.
@@ -5241,6 +5856,32 @@ def read_input(cache_dir, ref, *, field="output", offset=0, limit=16384, agent_t
             "value": value if complete else None, "text": None if complete else encoded[offset:end]}
 
 
+_AISP_USER_CONTRACT = 'user.aisp_contract'
+_AISP_CONTRACT_INLINE_BYTES = 4096
+_AISP_CONTRACT_PAGE_BYTES = 24000
+
+
+def _program_contract_value(program, doc, field):
+    if field == _AISP_USER_CONTRACT:
+        return program.aisp_entry.contract
+    return program.docs[doc].system[field]
+
+
+def _aisp_contract_page(value, encoded, offset, limit):
+    """Keep the serialized UTF-8 page within the existing model command budget."""
+    end = min(len(encoded), offset + limit)
+    if offset == 0 and end == len(encoded):
+        if len(json.dumps({'value': value}, ensure_ascii=False, indent=2).encode('utf-8')) <= _AISP_CONTRACT_PAGE_BYTES:
+            return end
+        end = max(1, end // 2)
+    while end > offset:
+        size = len(json.dumps(encoded[offset:end], ensure_ascii=False).encode('utf-8'))
+        if size <= _AISP_CONTRACT_PAGE_BYTES:
+            break
+        end = offset + max(1, (end - offset) * _AISP_CONTRACT_PAGE_BYTES // size)
+    return end
+
+
 def _program_contract_items(store, index, program, entry):
     """Project existing program rules, not a generated synopsis or a new precedence policy."""
     if not program or entry['kind'] not in ('business', 'sub'):
@@ -5262,6 +5903,28 @@ def _program_contract_items(store, index, program, entry):
                           'doc': doc, 'field': field, 'ref': ref, 'total_chars': len(encoded),
                           'value_sha256': identity['value_sha256'], 'complete': len(encoded) <= 768,
                           'value': value if len(encoded) <= 768 else None})
+    qualified = program.aisp_entry
+    if qualified is not None:
+        value = qualified.contract
+        encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+        instruction = qualified.author_instruction
+        identity = {'kind': 'program_contract', 'run': run, 'consumer': dict(index['current']),
+                    'doc': program.entry_file, 'field': _AISP_USER_CONTRACT,
+                    'source_sha256': program.entry.source_sha256,
+                    'author_instruction_sha256': sha256_bytes(instruction.encode('utf-8')),
+                    'value_sha256': sha256_bytes(encoded.encode('utf-8'))}
+        ref = base64.urlsafe_b64encode(json.dumps(identity, separators=(',', ':')).encode()).decode().rstrip('=')
+        message = {'role': 'user', 'content': {'instruction': instruction, 'aisp_contract': value}}
+        complete = len(json.dumps({'value': value, 'message': message}, ensure_ascii=False).encode('utf-8')) <= _AISP_CONTRACT_INLINE_BYTES
+        if not complete:
+            message = {'role': 'user', 'content': {'instruction': instruction}, 'aisp_contract_ref': ref}
+        items.append({'scope': 'entry_program', 'doc': program.entry_file, 'field': _AISP_USER_CONTRACT,
+                      'ref': ref, 'total_chars': len(encoded), 'value_sha256': identity['value_sha256'],
+                      'source_sha256': identity['source_sha256'], 'complete': complete,
+                      'value': value if complete else None, 'model_user_message': message,
+                      'delivery': 'Attach this content as a user-role message, separate from system instructions. '
+                                  'When aisp_contract_ref is present, page the full value, verify value_sha256, '
+                                  'and fill content.aisp_contract before attaching the message.'})
     return items
 
 
@@ -5308,11 +5971,12 @@ def read_program_contract(cache_dir, ref, *, offset=0, limit=16384, agent_ticket
     row = next((r for r in _program_contract_items(store, index, program, entry) if r['ref'] == ref), None)
     if row is None:
         raise EngineError(code, 'contract source, consumer or content changed; read the current directory')
-    value = program.docs[row['doc']].system[row['field']]
+    value = _program_contract_value(program, row['doc'], row['field'])
     encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
     if offset > len(encoded):
         raise EngineError(code, 'offset is beyond this contract')
-    end = min(len(encoded), offset + limit)
+    end = (_aisp_contract_page(value, encoded, offset, limit) if row['field'] == _AISP_USER_CONTRACT
+           else min(len(encoded), offset + limit))
     complete = offset == 0 and end == len(encoded)
     # Re-read both authorities before returning, without initializing or serving a node.
     fresh = _load_routed_program(_read_run_input(store))
@@ -6004,11 +6668,16 @@ def _source_template_needed(program, entry, steps, schema_out, prev_caches):
 
 
 def _build_reply(store, index, run_input, program, entry, visit, resume_kind, gate_answer, *, mode: dict | None = None,
-                 dispatch: dict | None = None, write_plan: bool = True, sub_agent: bool = False) -> dict:
+                 dispatch: dict | None = None, write_plan: bool = True, sub_agent: bool = False,
+                 observe_reference: bool = False, confirmed_assertion_binding: dict | None = None) -> dict:
     kind = entry["kind"]
     position = _position(index)
     steps = _served_steps(entry, program)
+    references = _observe_package_references(store, index, run_input, program, entry, visit, steps,
+                                             serving=True) if observe_reference else []
     prev_caches = _public_reference_caches(store, index)
+    active_frame = _frame_of(index, entry)
+    scoped_child = active_frame and any(f.get('call_binding') for f in index['call_stack'])
     prev_summary = _latest_payload(prev_caches[-1])["user_summary"] if prev_caches else None
     mode = mode or {"declared": "inline", "effective": "inline", "downgrade": None}
     reply = {"node": {"name": entry["name"], "kind": kind, "parent": entry.get("parent"), "depth": entry["depth"], "bare": _bare(entry),
@@ -6017,6 +6686,8 @@ def _build_reply(store, index, run_input, program, entry, visit, resume_kind, ga
              "resume": {"kind": resume_kind, "source": gate_answer["question_id"] if gate_answer else None,
                         "serve_no": int((index["nodes"].get(_node_key(entry["name"], visit)) or {}).get("serves") or 1)},
              "frame": None, "module": None, "dispatch": dispatch}
+    if references:
+        reply["observed_local_reads"] = references
     if kind == "engine":
         reply["reserved"], reply["topology"] = None, None
         ia = {"prev_node_summary": prev_summary, "user_message": run_input.get("user_message"),
@@ -6127,21 +6798,45 @@ def _build_reply(store, index, run_input, program, entry, visit, resume_kind, ga
                 s["satisfied_by_module"] = s['key'] in delegated
             reply["module"]["note"] = ("The sub-graph already ran and is recorded in the manifest; steps marked satisfied_by_module are "
                                        "satisfied by it (list them in steps.done, do not redo the work). Do the remaining steps on last_node.output.")
+            if (view.get('module') or {}).get('bound_call'):
+                reply['module']['last_node'] = None
+                reply['module']['sub_nodes'] = [{key: item[key] for key in ('id', 'node', 'order', 'status')}
+                                                 for item in reply['module']['sub_nodes']]
+                reply['module']['note'] = 'The named call has closed. Read its verified return in node_local_bindings when present.'
+        if scoped_child:
+            from . import module_order
+            visible_context = module_order.child_context(store, index, program, active_frame)
+        else:
+            visible_context = index['context']
+        from . import map_item_launch
+        map_item = map_item_launch.for_work(index, run_input, program, entry, visit)
+        if map_item is not None:
+            visible_context = {**visible_context, "current_item": copy.deepcopy(map_item["value"])}
         first_assert = steps[0]["assert"] if steps and steps[0]["assert"] else None
         reply["input_authority"] = {
-            "prev_node_summary": prev_summary, "user_message": run_input.get("user_message"),
+            "prev_node_summary": prev_summary, "user_message": None if scoped_child else run_input.get("user_message"),
             "assert": {"predecessors_committed": True, "primary_predecessor": topo["primary_predecessor"],
                        "declared_predecessors": first_assert["predecessors"] if first_assert else [], "graph_predecessors": topo["predecessors"]},
-            "required_fields": _required_fields_status(first_assert["required"] if first_assert else [], prev_caches, index["context"], _run_inputs(run_input)),
-            "context": index["context"], "gate_answer": gate_answer,
+            "required_fields": _required_fields_status(first_assert["required"] if first_assert else [], prev_caches,
+                                                       visible_context, {} if scoped_child else _run_inputs(run_input)),
+            "context": visible_context, "gate_answer": gate_answer,
         }
-        if frame:
-            from . import module_inputs
-            module_inputs.attach(program,index,frame,reply)
+        from . import module_inputs
+        module_inputs.attach(program,index,frame,reply,store=store,entry=entry)
+        if map_item is not None:
+            reply["input_authority"]["map_item_launch"] = map_item_launch.witness(map_item)
         gs = _gate_summary(view["gate_sources"])
         reply["gate"] = {"state": "CLEAR", "required": gs["required"], "source": gs["source"], "kind": gs["kind"],
                          "prompt_text": gs["prompt_text"], "public_prompt": None, "advisory": gs["advisory"]}
         action = steps[0]["text"] if steps else "(no steps)"
+    native_binding = confirmed_assertion_binding or (gate_answer.get("native_confirmation_binding") if gate_answer else None)
+    if kind in ('business', 'sub'):
+        from . import module_order
+        bound_binding = module_order.bound_binding(store, index, entry, visit)
+        if bound_binding and bound_binding['present']:
+            reply['input_authority']['node_local_bindings'] = {bound_binding['name']: bound_binding['value']}
+    if native_binding:
+        reply["input_authority"].setdefault('node_local_bindings', {})[native_binding['name']] = native_binding['value']
     from . import tool_faults
     reentry_receipt = tool_faults.human_reentry_receipt(store.cache_dir, index)
     if reentry_receipt:
@@ -6180,6 +6875,27 @@ def _build_reply(store, index, run_input, program, entry, visit, resume_kind, ga
         gate_answered=gate_answer if gate_answer else None, host_fences=(index.get("host") or {}).get("host_fences"), sub_agent=sub_agent,
         facts=node_facts, write_target=index.get('target_aiap_dir'))
     reply["node_facts"] = node_facts
+    typed_scope = _typed_mapped_output_scope(index, run_input, program, entry, sub_agent)
+    if typed_scope and "frame" in typed_scope:
+        reply['payload_rules'].append('For this mapped module node, a successful JSON array belongs in output. '
+                                      'Use ordinary JSON values without address markers in the array.')
+    elif typed_scope:
+        reply['payload_rules'].append('For this mapped node, a successful explicit null or JSON array belongs in output. '
+                                      'Use ordinary JSON values without address markers in the array. '
+                                      'If these steps complete without producing a value, omit output. '
+                                      'The Engine routes missing_output; do not fill an empty placeholder.')
+    active_call = (active_frame or {}).get('call_binding')
+    if active_call and active_call['terminals'].get(_bare(entry)) is True:
+        reply['module_completion'] = {'value_field': 'vars.module_completion.value', 'absence': 'omit vars.module_completion'}
+        reply['payload_rules'].append('When this authored terminal explicitly produces a return, put that JSON value in '
+                                      'vars.module_completion.value. Use JSON null for an explicit null. Omit vars.module_completion '
+                                      'when there is no return. The regular output field records this node.')
+    from . import native_state_get
+    native_state_get.attach(index, entry, visit, reply)
+    if references:
+        reply["payload_rules"].append("The engine has observed the declared package resources for this occurrence. "
+                                      "Keep each exact text in vars under its served binding and derive the output from them. "
+                                      "Native observations supply sys.io.read evidence without tool_calls entries.")
     if entry['name'] in (*ACCOUNTING_NODES, *ANSWER_NODES):
         node_facts['independent_budget'] = dispatch_budget.summary(index)
         from . import dispatch_accounting
@@ -6298,6 +7014,8 @@ def _recover_orphan_cache(store: RunStore, index: dict, run_input: dict, program
         if dispatch_lifecycle.replacement_accounting(index):
             from . import partial_commit
             return partial_commit.recover_unrecorded(store, index)
+        from . import partial_commit
+        partial_commit.require_unstopped(store)
         rec = store.read_json(store.gate_path(paused))
         if last.get("gate_answer"):
             _mark_gate_consumed(store, last["gate_answer"]["question_id"])
@@ -6309,6 +7027,8 @@ def _recover_orphan_cache(store: RunStore, index: dict, run_input: dict, program
     if dispatch_lifecycle.replacement_accounting(index):
         from . import partial_commit
         return partial_commit.recover_unrecorded(store, index)
+    from . import partial_commit
+    partial_commit.require_unstopped(store)
     payload = last["payload"]
     try:
         pre = _prevalidate_advance(store, index, run_input, program, entry, payload)
@@ -6353,6 +7073,10 @@ def commit(cache_dir: str | Path, node_name: str, payload_text: str, *, agent_ti
     store = RunStore(cache_dir)
     with store.lock():
         index = store.read_index()
+        from . import native_join_children, native_serial_convergence, native_state_get
+        native_join_children.guard_child(store)
+        native_serial_convergence.bound(store, index, agent_ticket=agent_ticket)
+        native_state_get.preflight(store, index, agent_ticket, committing=True)
         program_guard.assert_run_version(index)
         # Problem 85 (docs/05SoulRun 90 §2, ledger decisions 181 and 183): as in _serve; any mismatch is left to guard_submission.
         dispatch_budget.reinstall(store, index)
@@ -6380,7 +7104,10 @@ def commit(cache_dir: str | Path, node_name: str, payload_text: str, *, agent_ti
                 raise _ticket_error(index, node_name, agent_ticket, fenced)
             program = _load_routed_program(run_input) if index['run_state'] not in TERMINAL_STATES else None
             if program and index['run_state'] == 'RUNNING':
-                reason = dispatch_budget.preflight(index, program, _catalog_entry(index, index['current']['name']), store=store)
+                _require_confirmation_guard_host(store, index, program, run_input)
+                entry = _catalog_entry(index, index['current']['name'])
+                _require_native_aisp_agent(index, program, entry)
+                reason = dispatch_budget.preflight(index, program, entry, store=store)
                 if reason in ('ORIGINAL_EXECUTOR_RESUME_UNAVAILABLE', 'DISPATCH_LIVENESS_UNKNOWN'):
                     _, current_dispatch = _self_dispatch(index, _catalog_entry(index, index['current']['name']), index['current']['visit'])
                     if dispatch_identity.authority(store, index, current_dispatch):
@@ -6456,6 +7183,10 @@ def _next_after_commit(cache_dir,result,agent_ticket):
     try:
         served = serve(cache_dir, agent_ticket=agent_ticket, session="continue")
     except Exception as exc:  # the commit stands; a partially served next node is not silently replayed
+        if isinstance(exc, EngineError) and exc.code == 'AISP_AGENT_CAPABILITY_UNAVAILABLE':
+            result['next_plan_error'] = exc.as_dict()
+            result['next_plan_error_action'] = 'Keep the accepted commit. Wait for the trusted host to provide Agent capability.'
+            return result
         from . import tool_faults
         failure = (dict(status='ERROR',errors=[exc.as_dict()],
                         **tool_faults.capture(cache_dir,'next_node_after_commit',exc))
@@ -6586,8 +7317,77 @@ def _decode_payload_json(payload_text: str, notes: list | None = None):
     return payload
 
 
+def _typed_mapped_output_scope(index, run_input, program, entry, agent):
+    if (not program or not entry or agent or not run_input.get("program_binding_policy")
+            or entry["kind"] not in ("business", "sub") or entry.get("task") != "main"
+            or program.aisp_entry is not None
+            or program.loading_mode != "normal" or program.execution_loading_mode != "normal"
+            or program.entry.system.get("protocol") != "AISOP V1.0.0"
+            or any(doc.requires_e3 for doc in program.docs.values())):
+        return None
+    view = _view_for(program, entry)
+    mapping = view["reserved"].get("output_mapping")
+    visit = index["current"]["visit"]
+    state = index["nodes"].get(_node_key(entry["name"], visit)) or {}
+    if (type(mapping) is not str or not mapping or view["gate_sources"] or view["module"] or view["module_unresolved"]
+            or view["reserved"].get("execute_mode", "inline") != "inline" or state.get("dispatch")
+            or state.get("status") != "ACTIVE" or not state.get("serves")):
+        return None
+    frames = index["call_stack"]
+    if entry["kind"] == "business":
+        if (frames or entry.get("doc") not in (None, program.entry_file)
+                or "host_guarded_confirmation" in (program.runtime or {})):
+            return None
+        return {"mapping": mapping, "source_sha256": program.entry.source_sha256}
+    if (not frames or entry["depth"] != len(frames) or any(frame.get("call_binding") for frame in frames)
+            or index["current"]["name"] != entry["name"]):
+        return None
+    frame = frames[-1]
+    document = program.docs.get(frame["doc"])
+    if (document is None or frame["doc"] == program.entry_file or document.system.get("protocol") != "AISOP V1.0.0"
+            or entry["parent"] != frame["parent"] or state.get("parent") != frame["parent"]
+            or state.get("parent_visit") != frame["parent_visit"] or entry["doc"] != frame["doc"]
+            or entry["task"] != frame["task"]):
+        return None
+    parent = index["nodes"].get(_node_key(frame["parent"], frame["parent_visit"]), {})
+    module = parent.get("module") or {}
+    if (module.get("state") != "OPEN"
+            or any(module.get(key) != frame[key] for key in ("doc", "task", "ns", "dir"))):
+        return None
+    return {"mapping": mapping, "source_sha256": document.source_sha256, "node": entry["name"], "visit": visit,
+            "frame": {key: frame[key] for key in ("parent", "parent_visit", "doc", "task", "ns", "dir", "entered_at")}}
+
+
+def _typed_mapped_output_evidence(scope, payload):
+    if (not scope or payload.get("status") != "PASS" or "gate" in payload or "output" not in payload
+            or not (payload["output"] is None or type(payload["output"]) is list)):
+        return None
+    value = payload["output"]
+    if value is None and "frame" in scope:
+        return None
+    markers = []
+    try:
+        _address_markers(value, "output", markers)
+        data = dumps(value).encode("utf-8")
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise EngineError("SCHEMA_INVALID", "Mapped null or array output must be plain JSON.", field="output") from exc
+    if markers:
+        raise EngineError("SCHEMA_INVALID", "Mapped null or array output cannot contain address markers.", field="output")
+    return dict(scope, value_type="null" if value is None else "array", value_sha256=sha256_bytes(data))
+
+
+def _missing_mapped_output(scope, payload):
+    return bool(scope and "frame" not in scope and isinstance(payload, dict) and payload.get("status") == "PASS"
+                and not {"output", "gate", "module_control", "error_type"}.intersection(payload)
+                and not _hsaw_critical_declared(payload.get("hsaw_items")))
+
+
+def _mapping_failure_record(node, visit):
+    return {"type": "output_mapping_error", "reason": "missing_output", "node": node, "visit": visit}
+
+
 def _parse_payload(payload_text: str, notes: list | None = None, defaults: list | None = None, *, raw_gate_intents: list | None = None,
-                   na_reasons: list | None = None) -> dict:
+                   na_reasons: list | None = None, typed_mapped_scope: dict | None = None) -> dict:
     """defaults lists omitted terminal step placeholders; JSON identity precedes schema defaults."""
     try:
         payload = _decode_payload_json(payload_text, notes)
@@ -6595,6 +7395,18 @@ def _parse_payload(payload_text: str, notes: list | None = None, defaults: list 
         raise EngineError("JSON_INVALID", str(exc), field="$", expected="strict JSON object", example='{"schema_version": 1, ...}') from exc
     if not isinstance(payload, dict):
         raise EngineError("JSON_INVALID", "payload must be a JSON object", field="$", expected="object")
+    schema = commit_schema()
+    typed = _typed_mapped_output_evidence(typed_mapped_scope, payload)
+    missing = _missing_mapped_output(typed_mapped_scope, payload)
+    if typed or missing:
+        try:
+            strict_loads(payload_text)  # Repairs cannot establish typed output or its absence.
+        except ValueError as exc:
+            raise EngineError("JSON_INVALID", str(exc), field="$") from exc
+        if missing:
+            schema = dict(schema, required=[name for name in schema["required"] if name != "output"])
+        else:
+            schema = dict(schema, properties=dict(schema["properties"], output={"type": typed["value_type"]}))
     from . import public_path_text
     public_path_text.validate(payload,notes)
     if isinstance(payload.get("gate"), dict):
@@ -6624,10 +7436,10 @@ def _parse_payload(payload_text: str, notes: list | None = None, defaults: list 
             sources_address = src[0]
         if sources_address is not None:
             ev["sources"] = []
-    hits = schema_lite.machine_owned_hits(payload, commit_schema())
+    hits = schema_lite.machine_owned_hits(payload, schema)
     if hits:
         raise EngineError("MACHINE_FIELD_REJECTED", f"machine-owned fields present: {hits}", field=hits[0], expected="absent")
-    errors = repairs.repair_schema(payload, commit_schema(), schema_lite.validate, notes)   # alpha.99 (doc 239 P7): repaired and recorded first
+    errors = repairs.repair_schema(payload, schema, schema_lite.validate, notes)   # alpha.99 (doc 239 P7): repaired and recorded first
     if errors:
         first = errors[0]
         head = first["field"].split(".")[0].split("[")[0]
@@ -6989,20 +7801,38 @@ def _check_user_message(payload: dict, view: dict, served: list, notes: list, to
     return record
 
 
-def _commit_locked(store, index, run_input, program, node_name, payload_text, agent_ticket: str | None = None) -> dict:
+def _commit_locked(store, index, run_input, program, node_name, payload_text, agent_ticket: str | None = None,
+                   *, module_load_failure: dict | None = None, function_use_failure: dict | None = None,
+                   map_first_settlement: dict | None = None) -> dict:
     state = index["run_state"]
     if state in TERMINAL_STATES:
         raise EngineError("RUN_STATE_FORBIDS_COMMIT", f"run is {state}", field="$", expected="RUNNING")
     if state == "WAITING_USER":
         raise EngineError("RUN_STATE_FORBIDS_COMMIT", f"run is WAITING_USER on gate {index['gate']['question_id']}", field="$", expected="gate answered by host")
+    if _confirmation_retry_event(index):
+        raise EngineError("CONFIRM_NOT_READY", "open the new native confirmation before any commit", field="gate")
     current = index["current"]["name"]
     if _conditional_pending(store, index):
         raise EngineError('HUMAN_INTERPRETATION_REQUIRED', 'Interpret the host-recorded conditional reply before business execution or commit.',
                           field='human_compliance', expected='node_commit.py --interpret-human-reply')
     if node_name != current:
         raise EngineError("NODE_MISMATCH", f"current node is {current!r}", field="node", expected=current, example=current)
+    entry = _catalog_entry(index, current)
+    from . import map_first_dispatch
+    if map_first_dispatch.is_driver(program, entry):
+        if map_first_settlement is None or agent_ticket is not None:
+            raise EngineError("MAP_ISOLATED_OWNER_REQUIRED", "Only the original host can settle its bounded map.")
+    elif map_first_settlement is not None:
+        raise EngineError("MAP_ISOLATED_OWNER_REQUIRED", "The settlement does not match the current map driver.")
+    if (entry["kind"] == "sub" and program and entry.get("doc") != program.entry_file
+            and not function_use_failure
+            and _view_for(program, entry).get("external_confirmation_syntax_failure")):
+        raise EngineError("EXTERNAL_FUNCTION_FIRST_USE_UNAVAILABLE", "The engine must evaluate this invalid external function first.")
+    if module_load_failure is None and _closed_function_first_use_fault(store, index, program, entry):
+        raise EngineError("MODULE_METADATA_EVIDENCE_REQUIRED", "Serve the native function failure before committing its caller.")
+    guarded_step = _check_confirmation_guard(confirmation_guard.location, program, entry)
     from . import partial_commit
-    partial_commit.guard_submission(store, index, _catalog_entry(index, current), index['current']['visit'])
+    partial_commit.guard_submission(store, index, entry, index['current']['visit'])
     from . import blind_review
     review_binding = blind_review.active(store, index)
     from . import independent_inputs
@@ -7013,7 +7843,14 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
     defaults: list = []   # alpha.106 (doc 265 E4): skeleton defaults taken - machine.defaults_taken, never an anomaly
     raw_gate_intents = []
     na_reasons: list = []   # docs/05SoulRun 87: steps.not_applicable reasons - machine.steps_not_applicable
-    payload = _parse_payload(payload_text, parse_notes, defaults, raw_gate_intents=raw_gate_intents, na_reasons=na_reasons)   # alpha.58: escape repairs / intent normalisation are recorded, never rejected
+    typed_mapped_scope = _typed_mapped_output_scope(index, run_input, program, entry, agent_ticket)
+    payload = _parse_payload(payload_text, parse_notes, defaults, raw_gate_intents=raw_gate_intents, na_reasons=na_reasons,
+                             typed_mapped_scope=typed_mapped_scope)
+    from . import native_serial_convergence
+    native_serial_convergence.guard_payload(store, index, payload)
+    if guarded_step and _host_markers(payload):
+        raise EngineError("CONFIRM_HOST_PROOF_REQUIRED", "the guarded confirmation requires complete inline text",
+                          field="gate")
     from . import gate_delivery
     gate_delivery.require(store.cache_dir,index,node=node_name,payload=payload)
     if agent_ticket and _host_markers(payload):   # alpha.62 (doc 135 G1): a sub-agent's stream is never captured - fail at once, no wait
@@ -7041,7 +7878,6 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
             defaults.append("report_parts")
     if 'answer_details' in (payload.get('semantics') or {}) and (current not in FINAL_NODES or payload.get('gate')):
         raise EngineError('FINAL_DETAILS_INVALID', 'answer_details is only for a final summary/direct reply', field='semantics.answer_details')
-    entry = _catalog_entry(index, current)
     visit = index["current"]["visit"]
     key = _node_key(current, visit)
     node_entry = index["nodes"].setdefault(key, RunStore.new_node_entry(visit))
@@ -7058,11 +7894,25 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
     elif machine_dispatch and machine_dispatch.get('fallback'):
         executor_mode = dict(executor_mode, effective='inline', downgrade='AGENT_FALLBACK_INLINE')
     served = _served_steps(entry, program)
+    references = _observe_package_references(store, index, run_input, program, entry, visit, served, serving=False)
     if "steps" in defaults:   # alpha.106 (doc 265 E4): a PASS commit without a gate that left steps out did every served step
         payload["steps"]["done"] = [s["key"] for s in served]
     view = _view_for(program, entry)
     from . import module_order
+    if (module_load_failure is None and _native_module_failure(program, entry, view)
+            and not module_order.pending(index, entry, visit, module_order.boundary(program, entry, view))):
+        raise EngineError("MODULE_METADATA_EVIDENCE_REQUIRED", "Serve the native loader before committing this call.")
     module_phase = module_order.validate(store, index, program, entry, visit, view, payload)
+    frame = _frame_of(index, entry)
+    bound_call = (frame or {}).get('call_binding')
+    if bound_call and 'module_completion' in (payload.get('vars') or {}):
+        declared = (bound_call['terminals'].get(_bare(entry)) is True
+                    and payload['status'] == 'PASS' and not payload.get('gate') and not module_phase)
+        value = payload['vars']['module_completion']
+        if not declared or not isinstance(value, dict) or set(value) != {'value'}:
+            raise EngineError('BOUND_RUN_COMPLETION_INVALID', 'Only an authored successful terminal can carry one explicit completion value.',
+                              field='vars.module_completion')
+    module_binding = module_order.bound_binding(store, index, entry, visit)
     if current in ANSWER_NODES and not any(payload["steps"].values()):   # alpha.99 (doc 240): an answer without steps did the served ones
         payload["steps"]["done"] = [s["key"] for s in served]
     _check_steps_closed(payload, served, notes=parse_notes)   # alpha.99 (doc 239 P3): a gate's pause may leave steps remaining
@@ -7071,19 +7921,42 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
         parse_notes.append({"code": "DEGRADED_REASON_DEFAULTED", "text": "status DEGRADED without degraded_reason: the engine wrote that the reason is in this "
                                                                          "node's Report (alpha.99) - give the reason in degraded_reason"})
     artifacts = _check_artifacts(payload, program, index, store=store, notes=parse_notes)   # alpha.99 (doc 239 P2)
+    _check_package_references(payload, references)
     _check_permissions(payload, served, program)
+    _check_e3_completion(payload, served)
     _check_process_evidence(store, payload, notes=parse_notes)   # alpha.99 (doc 239 P1)
     payload = _resolve_sources_address(store, index, payload, notes=parse_notes)   # alpha.58 B6: evidence.sources given as one address (alpha.99: or the ledger)
     _check_sources(payload, store, program, parse_notes)   # alpha.59: relative source paths resolved and recorded
     payload = _resolve_address_refs(store, index, payload, sub_agent=bool(agent_ticket), notes=parse_notes)   # alpha.57/63: addresses verified, copies converted
     source_proof = _check_source_claims(store, index, payload, notes=parse_notes)   # alpha.99 (doc 239 §3.4): repaired or demoted, never refused
+    pending_answer = _pending_gate_answer(store, index, current, visit)
     hsaw_record = _check_hsaw_items(store, index, current, payload, notes=parse_notes, program=program,   # alpha.87 (doc 193): doubt / problem / bug items
-                                    pending_answer=_pending_gate_answer(store, index, current, visit))   # alpha.99 (doc 239 §3.3)
+                                    pending_answer=pending_answer)   # alpha.99 (doc 239 §3.3)
     prior_path = _cache_path_for(store, index, entry, visit)
     prior_cache = store.read_json(prior_path) if store.exists_path(prior_path) else None
+    if prior_cache is None and node_entry.get("cache_sha256") and _confirmation_assertion_route(program, entry, view):
+        raise EngineError("CONTINUATION_EVIDENCE_CHANGED", "the accepted confirmation pause is missing", field="evidence")
     if prior_cache is not None and sha256_bytes(store.read_bytes(prior_path)) != node_entry.get("cache_sha256"):
         raise EngineError("CONTINUATION_EVIDENCE_CHANGED", "prior occurrence evidence differs from the accepted cache digest", field="evidence")
-    assertion_failed, assert_anomalies = _check_sys_evidence_and_asserts(payload, served, prior_cache=prior_cache)
+    confirmed_assertion = _resume_confirmation_assertion(store, index, view, prior_cache, pending_answer)
+    native_binding = (confirmed_assertion["binding"] if confirmed_assertion
+                      else pending_answer.get("native_confirmation_binding") if pending_answer else None)
+    if confirmed_assertion:
+        recorded = payload.get("vars") or {}
+        receiver = native_binding["name"]
+        if receiver in recorded and recorded[receiver] != native_binding["value"]:
+            raise EngineError("HUMAN_REPLY_BINDING_INVALID", "The submitted variable differs from the original native choice.",
+                              field=f"vars.{receiver}")
+    from . import map_item_launch
+    map_item = map_item_launch.for_work(index, run_input, program, entry, visit)
+    from . import native_state_get
+    state_read = native_state_get.observed_step(index, entry, visit, payload)
+    assertion_failed, assert_anomalies = _check_sys_evidence_and_asserts(payload, served, prior_cache=prior_cache,
+                                                                       package_references=references,
+                                                                       native_binding=native_binding,
+                                                                       module_binding=module_binding,
+                                                                       map_item=map_item,
+                                                                       native_state_step=state_read.step if state_read else None)
     public_text = '\n'.join(str(payload.get(k) or '') for k in ('user_summary', 'explain', 'user_messages', 'semantics'))
     upstream_proofs = _public_source_context(store, index) if 'source_verified' in public_text else []
     assert_anomalies.extend(source_support.public_diagnostics(payload, source_proof, upstream=upstream_proofs, visit=visit,   # alpha.112 (doc 276)
@@ -7154,7 +8027,6 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
                           expected="no self-reported execution timings. The timing fields are " + ", ".join(TIMING_FIELDS) + ". " + TIMING_CLAIM_RULE
                                    + " Name the nodes and what happened; the engine measures time itself and shows it in every node's Audit line "
                                    "and in the run accounting")
-    pending_answer = _pending_gate_answer(store, index, current, visit)
     gate_view = (module_order.pre_view(view, program, entry) if module_phase and module_phase['state'] == 'ACCEPTED'
                  else module_order.post_view(store,index,program,entry,visit,view) if view else view)
     gs = _gate_summary(gate_view["gate_sources"]) if gate_view else {"required": False, "advisory": False}
@@ -7181,6 +8053,8 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
         raise EngineError("SCHEMA_INVALID", "required field 'steps' is missing", field="steps", expected="present",
                           example=_example_for("steps", "steps"))   # the alpha.105 refusal
     if "gate" in payload:  # a pause is not a final commit; successor and budget are judged on continuation
+        if "output" not in payload:
+            raise EngineError("SCHEMA_INVALID", "A paused submission requires output.", field="output", expected="present")
         if not hsaw_freeze and entry["name"] != NODE_MATCH and gs.get("source", "none") == "none":   # alpha.87: a question of the model's own is an hsaw_doubt gate
             raise EngineError("HSAW_ITEM_REQUIRED", "this node declares no gate: a question of your own needs a FREEZE_NOW hsaw_items entry",
                               field="hsaw_items", expected="one FREEZE_NOW item (doubt / problem / bug)", example=_EXAMPLES["hsaw_item"])
@@ -7190,7 +8064,42 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
             payload["gate"] = hsaw_gate.completed_gate(payload["gate"], hsaw_record["items"], current, index.get("user_language"), assert_anomalies)
             if gs.get('source','none')!='none':
                 hsaw_record['finding_only_intents']=sorted(({o.get('intent') for o in payload['gate']['options']}-existing_intents)&set(hsaw_gate.BUG_GATE_INTENTS))
-        _check_gate_shape(payload["gate"], view, allow_no_recommendation=bool(hsaw_freeze))
+        empty_selection = None
+        untimed_selection = None
+        timed_repeated_selection = None
+        input_selection = None
+        if program is not None and program.entry.system.get("protocol") == "AISOP V1.0.0":
+            eligible = (entry["kind"] == "business" and bool(node_entry.get("serves"))
+                        and executor_mode["effective"] == "inline"
+                        and not (agent_ticket or guarded_step or pending_answer or module_phase or hsaw_record
+                                 or prior_cache or review_binding or scoped_binding or assertion_failed))
+            empty_selection = _empty_native_selection(gate_view, payload["gate"], eligible=eligible)
+            if (eligible and empty_selection is None and program.aisp_entry is None
+                    and program.execution_loading_mode == "normal" and not index["call_stack"]
+                    and entry["depth"] == 0 and executor_mode["declared"] == "inline"):
+                if (gs["kind"] in {"input", "select"} and len(served) == 1
+                        and payload["steps"]["remaining"] == [served[0]["key"]]
+                        and not (payload["steps"]["done"] or payload["steps"]["not_applicable"]
+                                 or any(payload["evidence"].values()))):
+                    from . import native_input
+                    input_selection = native_input.declaration(store, gate_view, payload["gate"])
+                allow_assertion_tail = (visit == 1 and not (machine_dispatch or {}).get("ticket")
+                                        and payload["status"] == "PARTIAL"
+                                        and payload["steps"] == {"done": [], "not_applicable": [],
+                                                                 "remaining": [step["key"] for step in served]}
+                                        and not any(payload["evidence"].values()))
+                if allow_assertion_tail:
+                    allow_assertion_tail = _confirmation_assertion_route(program, entry, gate_view)
+                untimed_selection = _fixed_native_selection(gate_view, payload["gate"], timed=False,
+                                                            allow_assertion_tail=allow_assertion_tail)
+                if untimed_selection is None:
+                    timed_repeated_selection = _fixed_native_selection(gate_view, payload["gate"], timed=True)
+        numbered_selection = timed_repeated_selection or untimed_selection or {}
+        _check_gate_shape(payload["gate"], view, allow_no_recommendation=bool(hsaw_freeze),
+                          empty_native_choices=empty_selection is not None or
+                          (input_selection is not None and not input_selection["labels"]),
+                          allow_repeated_labels=(input_selection is not None
+                                                 or numbered_selection.get("number_repeated_labels", False)))
         _conditional_declaration(payload['gate'], view, entry, program)
         if hsaw_freeze:
             try:
@@ -7202,10 +8111,37 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
             prior = store.read_json(store.gate_path(pending_answer["question_id"]))
             if _gate_identity(payload["gate"]) == _gate_identity(prior):
                 raise EngineError("GATE_ALREADY_ANSWERED", "this menu was already answered", field="gate")
-        return _pause_with_gate(store, index, entry, visit, payload, node_entry, gate_view, machine_dispatch, pending_answer, executor_mode,
-                                source_proof=source_proof, anomalies=assert_anomalies, hsaw=hsaw_record,
-                                route_binding=_router_option_bindings(run_input, payload['gate'], raw_gate_intents)
-                                if current == NODE_MATCH and not hsaw_freeze else None)
+        try:
+            return _pause_with_gate(store, index, entry, visit, payload, node_entry, gate_view, machine_dispatch, pending_answer, executor_mode,
+                                    program=program, settle_explicit_argument_failure=entry["kind"] == "business"
+                                    and program is not None and program.entry.system.get("protocol") == "AISOP V1.0.0",
+                                    empty_selection=empty_selection, untimed_selection=untimed_selection,
+                                    timed_repeated_selection=timed_repeated_selection, input_selection=input_selection,
+                                    source_proof=source_proof, anomalies=assert_anomalies, hsaw=hsaw_record,
+                                    route_binding=_router_option_bindings(run_input, payload['gate'], raw_gate_intents)
+                                    if current == NODE_MATCH and not hsaw_freeze else None)
+        except _ConfirmationPrewaitError as failure:
+            if (entry["kind"] != "business" or program.entry.system.get("protocol") != "AISOP V1.0.0"
+                    or not dispatch_lifecycle.replacement_accounting(index)
+                    or agent_ticket or (machine_dispatch or {}).get("ticket") or executor_mode["effective"] != "inline"
+                    or not node_entry.get("serves") or len(served) != 1 or served[0]["mixed"]
+                    or served[0]["permission"] == "denied" or payload["steps"]["remaining"] != [failure.step]
+                    or any(payload["evidence"].values()) or hsaw_record or pending_answer or guarded_step
+                    or prior_cache is not None or module_phase or assertion_failed or review_binding or scoped_binding
+                    or view["reserved"].get("retry_policy")):
+                raise
+            failed = _confirmation_prewait_payload(index, current, failure, payload["steps"])
+            if _error_handler(view, failed, index, entry) == current:
+                raise
+            return _commit_confirmation_prewait_failure(
+                store, index, run_input, program, entry, visit, failed, node_entry, failure,
+                machine_dispatch, executor_mode)
+    if guarded_step:
+        if not pending_answer:
+            raise EngineError("CONFIRM_HOST_PROOF_REQUIRED", "the guarded occurrence requires a host-delivered native answer",
+                              field="gate")
+        original = store.read_json(store.gate_path(pending_answer["question_id"]))
+        _verify_confirmation_guard(store, index, original, program=program)
     if hsaw_freeze:
         raise EngineError("HSAW_GATE_REQUIRED", "a FREEZE_NOW item stops execution here: this commit must carry the hsaw_doubt gate",
                           field="gate", expected="gate with resume_boundary", example=_EXAMPLES["gate"])
@@ -7259,7 +8195,21 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
     if payload["status"] in ("PARTIAL", "DEGRADED") and payload["steps"]["remaining"] and not module_phase:
         raise EngineError("STEPS_NOT_CLOSED", "unfinished work requires a real gate or an honest failure, not a terminal partial commit",
                           field="steps.remaining", expected=[], example=[])
+    if (confirmed_assertion and assertion_failed and payload["status"] == "PASS"
+            and payload.get("error_type") is None and not (hsaw_freeze or hsaw_hard)
+            and payload["steps"]["done"] == confirmed_assertion["steps"]):
+        payload["status"] = "FAIL"
+        payload["error_type"] = "assertion_error"
+        payload.pop("next_hint", None)
     _apply_gate_branch(store, index, entry, visit, payload)
+    mapping_failure = None
+    if _missing_mapped_output(typed_mapped_scope, payload):
+        payload["status"] = "FAIL"
+        payload.pop("next_hint", None)
+        if not assertion_failed:
+            mapping_failure = _mapping_failure_record(current, visit)
+            payload["error_type"] = mapping_failure["type"]
+            assert_anomalies.append({"code": "OUTPUT_MAPPING_ERROR", "text": mapping_failure["reason"]})
     if not module_phase or module_phase['state'] != 'ACCEPTED':
         _check_next_hint(payload, view, _planned_next(index, entry), program, in_frame=_frame_of(index, entry) is not None, notes=assert_anomalies)
     budget = _budget_for(entry["kind"], program)
@@ -7322,12 +8272,35 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
                "artifacts": artifacts, "logical_tool_calls": len(payload["evidence"]["tool_calls"]), "assertion_failed": assertion_failed,
                "engine_anomalies": assert_anomalies, "dispatch": machine_dispatch, "execution_mode": executor_mode,
                "revisit": pre.get("revisit")}
+    observed_done = [{key: value for key, value in reference.items() if key != "text"}
+                     for reference in references if reference["step"] in payload["steps"]["done"]]
+    if observed_done:
+        machine["package_reference_reads"] = observed_done
+        if len(observed_done) == 1:
+            machine["package_reference_read"] = observed_done[0]
     if review_binding:
         _, owner = _self_dispatch(index, entry, visit)
         machine['review_binding'] = copy.deepcopy(owner['review_binding'])
     if scoped_binding:
         _, owner = _self_dispatch(index, entry, visit)
         machine['input_binding'] = copy.deepcopy(owner['input_binding'])
+    if module_load_failure is not None:
+        machine["module_load_failure"] = module_load_failure
+    if function_use_failure is not None:
+        machine["function_use_failure"] = function_use_failure
+    if state_read is not None:
+        machine["native_state_get"] = state_read.witness()
+    if map_first_settlement is not None:
+        machine["map_first_settlement"] = map_first_settlement
+    if pre.get(native_serial_convergence.KEY) is not None:
+        machine[native_serial_convergence.KEY] = pre[native_serial_convergence.KEY]
+    if map_item is not None:
+        machine["map_item_launch"] = map_item_launch.witness(map_item)
+    typed_output = _typed_mapped_output_evidence(typed_mapped_scope, payload)
+    if typed_output is not None and not assertion_failed:
+        machine["typed_mapped_output"] = typed_output
+    if mapping_failure is not None:
+        machine["output_mapping_error"] = mapping_failure
     if module_phase:
         machine['module_prefix'] = module_phase
     if human_compliance:
@@ -7363,11 +8336,46 @@ def _commit_locked(store, index, run_input, program, node_name, payload_text, ag
     if entry["kind"] == "sub":
         machine["tree"] = {"parent": entry["parent"], "parent_visit": node_entry.get("parent_visit"), "depth": entry["depth"],
                            "order": node_entry.get("order"), "doc": entry["doc"], "task": entry["task"]}
-    from . import partial_commit
-    partial_commit.prepare(store, index, entry, visit,
-                           dict(payload=payload, machine=machine, gate_answer=pending_answer),
-                           hsaw_events=hsaw_record['events'] if hsaw_record else (),
-                           shared_events=hsaw_record['events'] if hsaw_record else ())
+    return _write_completed_occurrence(store, index, run_input, program, entry, visit, payload, machine,
+                                       pre, pending_answer, hsaw_record)
+
+
+def _confirmation_prewait_payload(index, node, failure, steps):
+    summary = ("确认超时参数无效，确认未呈现。" if str(index.get("user_language") or "").startswith("zh")
+               else "The confirmation timeout argument is invalid. No confirmation was presented.")
+    return {"schema_version": 1, "node": node, "status": "FAIL", "output": {},
+            "error_type": confirm_timeout_policy.ConfirmTimeoutError.error_type,
+            "user_summary": summary, "explain": failure.message, "user_messages": [],
+            "steps": steps, "anomalies": [], "evidence": {"artifacts": [], "sources": [], "tool_calls": []}}
+
+
+def _commit_confirmation_prewait_failure(store, index, run_input, program, entry, visit, payload,
+                                         node_entry, failure, dispatch, mode):
+    fact = {"error_type": payload["error_type"], "reason": failure.message, "node": entry["name"],
+            "visit": visit, "step": failure.step, "trace_id": index["trace_id"],
+            "task": entry.get("task") or "main", "document_sha256": program.entry.source_sha256}
+    pre = _prevalidate_advance(store, index, run_input, program, entry, payload)
+    machine = {"committed_at": now_iso(), "ready_at": node_entry["ready_at"],
+               "trace_id": index["trace_id"], "engine_version": ENGINE_VERSION,
+               "artifacts": [], "logical_tool_calls": 0, "assertion_failed": False,
+               "engine_anomalies": [{"code": failure.code, "text": f"{failure.step}: {failure.message}"}],
+               "dispatch": dispatch, "execution_mode": mode, "revisit": pre.get("revisit"),
+               "native_confirmation_argument_failure": fact}
+    return _write_completed_occurrence(store, index, run_input, program, entry, visit, payload, machine,
+                                       pre, None, None)
+
+
+def _write_completed_occurrence(store, index, run_input, program, entry, visit, payload, machine,
+                                pre, pending_answer, hsaw_record):
+    current = entry["name"]
+    key = _node_key(current, visit)
+    cache_path = _cache_path_for(store, index, entry, visit)
+    if not machine.get("native_confirmation_argument_failure"):
+        from . import partial_commit
+        partial_commit.prepare(store, index, entry, visit,
+                               dict(payload=payload, machine=machine, gate_answer=pending_answer),
+                               hsaw_events=hsaw_record['events'] if hsaw_record else (),
+                               shared_events=hsaw_record['events'] if hsaw_record else ())
     if store.exists_path(cache_path):
         store.append_continuation(cache_path, {"payload": payload, "machine": machine, "gate_answer": pending_answer})
     else:
@@ -8898,7 +9906,90 @@ def _fill_human_decisions(store: RunStore, index: dict, node: str, visit: int, p
     return payload, decisions
 
 
-def _check_sys_evidence_and_asserts(payload: dict, served: list[dict], *, prior_cache: dict | None = None) -> tuple[bool, list[dict]]:
+def _refuse_exclusive_create(program):
+    if program is not None and any(doc.requires_e3 for doc in program.docs.values()):
+        raise EngineError("E3_CAPABILITY_UNAVAILABLE", "The bound create-only provider is not active for this run.")
+
+
+def _check_e3_completion(payload, served):
+    guarded = [step for step in served if (step.get("sys") or {}).get("name") == aisop_parse.E3_SYS_CALL]
+    if not guarded:
+        return
+    done = set(payload["steps"]["done"])
+    if payload["status"] == "PASS" and any(step["key"] not in done for step in guarded):
+        raise EngineError("E3_COMPLETION_REQUIRED", "A create-only step cannot be skipped on PASS.", field="steps.done")
+    if any(step["key"] in done for step in guarded):
+        raise EngineError("E3_PROVIDER_EVIDENCE_REQUIRED", "Done needs the actual create-only provider receipt for this occurrence.",
+                          field="steps.done")
+    output = payload.get("output")
+    if isinstance(output, dict) and "destination_identity" in output:
+        raise EngineError("E3_PROVIDER_EVIDENCE_REQUIRED", "The claimed destination differs from the actual provider receipt.",
+                          field="output.destination_identity")
+
+
+def _observe_package_references(store, index, run_input, program, entry, visit, steps, *, serving):
+    if not (run_input.get("program_binding_policy") and program):
+        return []
+    denied = {step["key"] for step in steps if step.get("permission") == "denied"}
+    document = program.docs.get(entry.get("doc") or program.entry_file)
+    v1_reference_read = (os.name == "nt" and bool(denied)
+                         and program.frontmatter.get("protocol") == program_loader.SUPPORTED_PROTOCOL
+                         and program.entry.system.get("protocol") == "AISOP V1.0.0"
+                         and document is not None and document.system.get("protocol") == "AISOP V1.0.0")
+    if not v1_reference_read:
+        return []
+    observations = []
+    try:
+        for request in package_reference_reads.requests(program, entry, visit, steps, route_bound=True):
+            # The fallback observes only the exact immutable package read;
+            # it never extends the workspace grant.
+            root, separator, leaf = request["path"].partition("/")
+            if (request["step"] not in denied or root != "reference" or not separator
+                    or not leaf or "/" in leaf or leaf.casefold() in {"aiap.md", "skill.md", "identity.jws", "insights.json"}):
+                break
+            observed = package_reference_reads.observe(program, index["trace_id"], request, store.cache_dir)
+            receipt = package_reference_reads.receipt_path(store, index["trace_id"], request)
+            if serving and not store.exists_path(receipt):
+                store.write_json_once(receipt, observed)
+            if not store.exists_path(receipt) or dumps(store.read_json(receipt)) != dumps(observed):
+                raise package_reference_reads.ObservationError("The current package reference differs from the served observation.")
+            observations.append(observed)
+    except (package_reference_reads.ObservationError, OSError, RunStoreError) as exc:
+        raise EngineError("PACKAGE_REFERENCE_NOT_ESTABLISHED", str(exc), field="steps") from exc
+    observed_keys = {row["step"] for row in observations}
+    for step in steps:
+        if step["key"] in observed_keys:
+            step["permission"] = "allowed"
+    return observations
+
+
+def _check_package_references(payload, references):
+    if not references:
+        return
+    keys = {ref["step"] for ref in references}
+    if any(call.get("step") in keys or (not call.get("step") and call.get("sys_call") == "sys.io.read")
+           for call in payload["evidence"]["tool_calls"]):
+        raise EngineError("PACKAGE_REFERENCE_EVIDENCE_INVALID", "The engine observation supplies the package read evidence.",
+                          field="evidence.tool_calls")
+    incomplete_prefix = False
+    for reference in references:
+        if reference["step"] not in payload["steps"]["done"]:
+            incomplete_prefix = True
+            if payload["status"] == "PASS":
+                raise EngineError("PACKAGE_REFERENCE_EVIDENCE_INVALID", "PASS requires the observed package read.", field="steps.done")
+        else:
+            if incomplete_prefix:
+                raise EngineError("PACKAGE_REFERENCE_EVIDENCE_INVALID", "Complete observed package reads in their original step order.",
+                                  field="steps.done")
+            if (payload.get("vars") or {}).get(reference["binding"]) != reference["text"]:
+                raise EngineError("PACKAGE_REFERENCE_EVIDENCE_INVALID", "The read binding differs from the exact observed package text.",
+                                  field=f"vars.{reference['binding']}")
+
+
+def _check_sys_evidence_and_asserts(payload: dict, served: list[dict], *, prior_cache: dict | None = None,
+                                   package_references=(), native_binding: dict | None = None,
+                                   module_binding: dict | None = None, map_item: dict | None = None,
+                                   native_state_step: str | None = None) -> tuple[bool, list[dict]]:
     """R-23 / I-08. Returns (assertion_failed, anomalies).
 
     The engine re-evaluates the PROGRAM's assertion expression (from the step text) against the
@@ -8913,9 +10004,29 @@ def _check_sys_evidence_and_asserts(payload: dict, served: list[dict], *, prior_
     failed = False
     anomalies: list[dict] = []
     history = list(_evidence_records(prior_cache)) if prior_cache else []
+    observed_keys = {ref["step"] for ref in package_references}
+    completed = done | {step for record in history for step in record.get("payload", {}).get("steps", {}).get("done", [])}
+    native_selection_visible = False
+    module_result_visible = False
     for s in served:
         sysc = s.get("sys")
+        if native_binding is not None:
+            if s["key"] == native_binding["step"]:
+                native_selection_visible = True
+            elif (native_selection_visible and sysc and sysc.get("valid")
+                  and sysc.get("store") == native_binding["name"] and s["key"] in completed
+                  and sysc["name"] not in {"sys.assert", "sys.io.notify", "sys.io.print"}):
+                native_selection_visible = False
+        if module_binding:
+            if s['key'] == module_binding['step']:
+                module_result_visible = True
+            elif module_result_visible and sysc and sysc.get('valid') and (
+                    sysc.get('store') == module_binding['name'] and s['key'] in completed
+                    and sysc['name'] not in {'sys.assert', 'sys.io.notify', 'sys.io.print'}):
+                module_result_visible = False
         if not sysc or s["key"] not in done:
+            continue
+        if s["key"] in observed_keys or s["key"] == native_state_step:
             continue
         if sysc["name"] == "sys.assert":
             r = results.get(s["key"])
@@ -8928,16 +10039,42 @@ def _check_sys_evidence_and_asserts(payload: dict, served: list[dict], *, prior_
                 raise EngineError("ASSERTION_RESULT_MISMATCH", f"no sys_assert_results entry for {s['key']}", field="evidence.sys_assert_results",
                                   expected=f"entry with step={s['key']!r}, context_snapshot holding the variables the program's expression names")
             program_expr = aisop_parse.first_string_arg(sysc["args"]) or ""
-            try:
-                engine_result = bool(aisop_parse.eval_expression(program_expr, r["context_snapshot"]))
-            except aisop_parse.ExpressionError as exc:
-                msg = str(exc)
-                if msg.startswith("Undefined variable"):
-                    raise EngineError("ASSERTION_RESULT_MISMATCH", f"{s['key']}: {msg} (program expression {program_expr!r})", field="evidence.sys_assert_results",
-                                      expected="context_snapshot with every variable the program's expression names")
-                anomalies.append({"code": "ASSERT_EXPRESSION_UNSUPPORTED", "text": f"{s['key']}: program expression {program_expr!r} is outside AISOP §6.11 ({msg}); declared result {r['result']} accepted unverified"})
-                failed = failed or not bool(r["result"])
-                continue
+            snapshot = r["context_snapshot"]
+            if map_item is not None:
+                from . import map_item_launch
+                if ("current_item" in snapshot and
+                        map_item_launch.canonical(snapshot["current_item"]) != map_item_launch.canonical(map_item["value"])):
+                    raise EngineError("ASSERTION_RESULT_MISMATCH", "The submitted snapshot differs from its original map item.",
+                                      field="evidence.sys_assert_results")
+                snapshot = {**snapshot, "current_item": map_item["value"]}
+            if module_result_visible and not (native_selection_visible and native_binding['name'] == module_binding['name']):
+                name = module_binding['name']
+                if name in snapshot and (not module_binding['present'] or
+                        json.dumps(snapshot[name], sort_keys=True) != json.dumps(module_binding['value'], sort_keys=True)):
+                    raise EngineError('ASSERTION_RESULT_MISMATCH', f"{s['key']}: context_snapshot differs from the verified subgraph return",
+                                      field='evidence.sys_assert_results')
+                if module_binding['present']:
+                    snapshot = {**snapshot, name: module_binding['value']}
+            if native_selection_visible:
+                receiver, selected = native_binding["name"], native_binding["value"]
+                if receiver in snapshot and snapshot[receiver] != selected:
+                    raise EngineError("ASSERTION_RESULT_MISMATCH",
+                                      f"{s['key']}: context_snapshot disagrees with the native confirmation receiver",
+                                      field="evidence.sys_assert_results")
+                snapshot = {**snapshot, receiver: selected}
+            if map_item is not None and sysc["valid"] and s["key"] == "step1" and s["text"] == map_item_launch.ENABLED_ASSERTION:
+                engine_result = map_item_launch.evaluate_enabled_assertion(map_item)
+            else:
+                try:
+                    engine_result = bool(aisop_parse.eval_expression(program_expr, snapshot))
+                except aisop_parse.ExpressionError as exc:
+                    msg = str(exc)
+                    if msg.startswith("Undefined variable"):
+                        raise EngineError("ASSERTION_RESULT_MISMATCH", f"{s['key']}: {msg} (program expression {program_expr!r})", field="evidence.sys_assert_results",
+                                          expected="context_snapshot with every variable the program's expression names")
+                    anomalies.append({"code": "ASSERT_EXPRESSION_UNSUPPORTED", "text": f"{s['key']}: program expression {program_expr!r} is outside AISOP §6.11 ({msg}); declared result {r['result']} accepted unverified"})
+                    failed = failed or not bool(r["result"])
+                    continue
             if engine_result != bool(r["result"]):
                 raise EngineError("ASSERTION_RESULT_MISMATCH", f"{s['key']}: model says {r['result']}, engine says {engine_result} for {program_expr!r}",
                                   field="evidence.sys_assert_results", expected=engine_result)
@@ -9091,7 +10228,8 @@ def _normalize_gate_shape(gate: dict, notes: list | None) -> None:
                       "text": "; ".join(changed) + " (alpha.99)"})
 
 
-def _check_gate_shape(gate: dict, view: dict | None = None, allow_no_recommendation: bool = False) -> None:
+def _check_gate_shape(gate: dict, view: dict | None = None, allow_no_recommendation: bool = False, *,
+                      empty_native_choices=False, allow_repeated_labels=False) -> None:
     for i, option in enumerate(gate['options']):
         field = f'gate.options[{i}]'
         if any(a.strip().lower() in {'all', 'everything', '全部', '全接受', '全部接受'}
@@ -9115,9 +10253,9 @@ def _check_gate_shape(gate: dict, view: dict | None = None, allow_no_recommendat
                               field=field + '.next_hint', expected=_successor_candidates(view) if view else [])
     intents = [o["intent"] for o in gate["options"]]
     labels = [o["label"] for o in gate["options"]]
-    if len(set(intents)) != len(intents) or len(set(labels)) != len(labels):
+    if len(set(intents)) != len(intents) or (not allow_repeated_labels and len(set(labels)) != len(labels)):
         raise EngineError("GATE_SHAPE_INVALID", "duplicate option intents or labels", field="gate.options", expected="unique intents and labels")
-    if not any(o["kind"] == "execute" for o in gate["options"]):
+    if not empty_native_choices and not any(o["kind"] == "execute" for o in gate["options"]):
         raise EngineError("GATE_SHAPE_INVALID", "at least one execute option", field="gate.options", expected="kind execute present")
     rec = gate.get("recommendation")   # alpha.28 GA: required — a recommendation with its reason, never a choice (Axiom 0)
     if not rec or (rec not in intents and not (allow_no_recommendation and rec == hsaw_gate.NO_RECOMMENDATION)):   # alpha.87: an hsaw_doubt gate may say "none"
@@ -9383,8 +10521,20 @@ def _prevalidate_advance(store, index, run_input, program, entry, payload) -> di
         if snap is None:
             raise EngineError("ROUTE_INVALID", f"{package!r} not in registry snapshot", field="route.package", expected=index["route"]["snapshot"] + [NO_MATCH])
         routed = _load_bound_program(run_input, snap)
-        pre.update({"snap": snap, "program": routed, "analysis": program_loader.analyze(routed)})
+        if _require_confirmation_guard_host(store, index, routed, run_input) is not None:
+            pre["guarded_confirmation_required"] = True
+        from . import map_first_dispatch
+        analysis = program_loader.analyze(routed,
+                                          defer_external_confirmation_syntax=bool(run_input.get("program_binding_policy") and (routed.loading_mode != "node" or _host_has_agent_tool(index))),
+                                          isolated_map_driver=map_first_dispatch.admitted_driver(store, index, routed))
+        if routed.aisp_entry is not None and not analysis['fatal_count'] and run_input.get('program_binding_policy'):
+            try:
+                pre['aisp_read_only_resources'] = aisp_entry.capture_resources(routed.dir, routed.aisp_entry)
+            except aisp_entry.AispEntryError as exc:
+                raise EngineError('AISP_RESOURCE_INVALID', str(exc), field='program') from exc
+        pre.update({"snap": snap, "program": routed, "analysis": analysis})
     elif entry["name"] == NODE_SETUP:
+        _refuse_exclusive_create(program)
         path = payload.get("outer_nodes_in_path")
         if not path:
             raise EngineError("PATH_INVALID", "outer_nodes_in_path is required at Router.cache-setup", field="outer_nodes_in_path", expected="non-empty list", example=_EXAMPLES["outer_nodes_in_path"])
@@ -9392,13 +10542,20 @@ def _prevalidate_advance(store, index, run_input, program, entry, payload) -> di
             pre["catalog"] = program_loader.compile_outer_path(program, path, report_node=_report_node(index))
         except program_loader.ProgramError as exc:
             raise EngineError(exc.code, exc.detail, field="outer_nodes_in_path", expected="a main-graph walk", example=_EXAMPLES["outer_nodes_in_path"])
+        from . import map_first_dispatch
+        driver = map_first_dispatch.admitted_driver(store, index, program)
         fatal = []
         for name in path:
             v = program_loader.node_view(program, name)
-            if v["unsupported_reserved"]:
-                fatal.append({"code": "UNSUPPORTED_RESERVED_KEY", "severity": "FATAL", "detail": f"node {name} uses {v['unsupported_reserved']}"})
+            unsupported = [key for key in v["unsupported_reserved"] if name != driver or key != "map"]
+            if unsupported:
+                fatal.append({"code": "UNSUPPORTED_RESERVED_KEY", "severity": "FATAL", "detail": f"node {name} uses {unsupported}"})
         pre["fatal"] = fatal
     elif entry["kind"] in ("business", "sub"):
+        from . import native_serial_convergence
+        transition = native_serial_convergence.transition(store, index, program, entry, payload)
+        if transition is not None:
+            return {native_serial_convergence.KEY: transition}
         view = _view_for(program, entry)
         frame = _frame_of(index, entry)
         chosen = ((None if hsaw_gate.hard_fail_items(payload.get("hsaw_items")) else _error_handler(view, payload, index, entry)) if payload["status"] == "FAIL" else   # alpha.87
@@ -9448,9 +10605,398 @@ def _pause_block(store: RunStore, index: dict, entry: dict, visit: int, payload:
     return block
 
 
-def _pause_with_gate(store, index, entry, visit, payload, node_entry, view, machine_dispatch: dict | None = None, pending_answer: dict | None = None, executor_mode: dict | None = None, *, source_proof=None, anomalies=None, hsaw: dict | None = None, route_binding: dict | None = None) -> dict:
+def _empty_native_selection(view, gate, *, eligible):
+    if view is None:
+        return None
+    authored = []
+    for step in view["steps"]:
+        declared = step.get("sys")
+        if not declared or declared["name"] != "sys.io.confirm":
+            continue
+        try:
+            arguments = declared["args"]
+            if confirm_choice_policy.declares_empty_selection(arguments):
+                authored.append(step)
+        except confirm_timeout_policy.ConfirmTimeoutError:
+            continue  # The original whole-call argument error still owns malformed delimiters.
+    if not authored:
+        return None
+    step = authored[0]
+    required = [source for source in view["gate_sources"] if source["required"]]
+    if (not eligible or len(view["steps"]) != 1 or len(authored) != 1 or step["mixed"]
+            or len(required) != 1 or required[0]["source"] != "sys_io_call"
+            or required[0]["kind"] != "confirm" or required[0]["step"] != step["key"]
+            or gate.get("conditional_reply")):
+        raise EngineError("CONFIRM_ARGUMENT_ERROR", "unavailable empty native selection", field="gate")
+    declared = step["sys"]
+    try:
+        aisop_parse.validate_confirmation_receiver_gaps(step["text"])
+        labels = confirm_choice_policy.parse_selection(declared["args"], declared.get("store"), allow_empty=True)
+        if labels != [] or not confirm_choice_policy.same_literal_prompt(declared["args"], gate["question"]):
+            raise confirm_choice_policy.ChoiceError("menu_must_match_native_question")
+        verified = confirm_choice_policy.verify_menu(labels, gate["options"], control_words=CONFIRM_CONTROL_WORDS)
+    except (aisop_parse.AisopFormatError, confirm_choice_policy.ChoiceError) as exc:
+        raise EngineError("CONFIRM_ARGUMENT_ERROR", str(exc), field=f"steps.{step['key']}") from exc
+    return {"step": step["key"], "store": declared.get("store"), "native_labels": verified}
+
+
+_CONFIRM_ASSERTION = re.compile(
+    r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:==|!=)[ \t]*"
+    r"""(?:"[^"\\\x00-\x1f\ud800-\udfff]*"|'[^'\\\x00-\x1f\ud800-\udfff]*')[ \t]*"""
+)
+
+
+def _confirmation_assertion_tail(view):
+    """Recognize one untimed choice consumed only by an adjacent literal comparison."""
+    if (not view or view["type"] != "process" or len(view["steps"]) != 2
+            or len(view["topology"]["next_candidates"]) != 1):
+        return None
+    if (set(view["reserved"]) != {"on_error"} or type(view["reserved"]["on_error"]) is not dict
+            or not view["reserved"]["on_error"].get("assertion_error")):
+        return None
+    first, second = view["steps"]
+    confirm, assertion = first.get("sys") or {}, second.get("sys") or {}
+    receiver = confirm.get("store")
+    if (first["mixed"] or second["mixed"] or confirm.get("name") != "sys.io.confirm"
+            or not confirm.get("valid") or receiver in {None, "null", "None", "true", "True", "false", "False"}
+            or assertion.get("name") != "sys.assert" or not assertion.get("valid") or assertion.get("store")):
+        return None
+    expression = aisop_parse.first_string_arg(assertion["args"])
+    comparison = _CONFIRM_ASSERTION.fullmatch(expression or "")
+    if (comparison is not None and comparison[1] == receiver
+            and assertion["args"].strip() in (f"'{expression}'", f'"{expression}"')):
+        return second["key"]
+    return None
+
+
+def _confirmation_assertion_route(program, entry, view):
+    if (program is None or entry["kind"] != "business" or entry["depth"] != 0
+            or program.entry.system.get("protocol") != "AISOP V1.0.0"
+            or program.entry.system.get("flow_format") != "jsonflow" or not _confirmation_assertion_tail(view)):
+        return False
+    graph = _graph_for(program, entry)
+    target = view["reserved"]["on_error"]["assertion_error"]
+    return (type(target) is str and target != entry["name"] and target not in view["topology"]["next_candidates"]
+            and target in graph["nodes"] and graph["node_types"].get(target) != "end")
+
+
+def _fixed_native_selection(view, gate, *, timed, allow_assertion_tail=False):
+    """Bind an ordinary literal untimed menu or an explicitly repeated timed menu."""
+    if not view or view["module"] or view["module_unresolved"] or gate.get("conditional_reply"):
+        return None
+    assertion_tail = _confirmation_assertion_tail(view) if not timed and allow_assertion_tail else None
+    if len(view["steps"]) != 1 and assertion_tail is None:
+        return None
+    step = view["steps"][0]
+    declared = step.get("sys") or {}
+    required = [item for item in view["gate_sources"] if item["required"]]
+    if (step["mixed"] or declared.get("name") != "sys.io.confirm" or declared.get("valid") is not True
+            or len(required) != 1 or required[0]["step"] != step["key"]
+            or required[0]["source"] != "sys_io_call" or required[0]["kind"] != "confirm"):
+        return None
+    arguments = declared["args"]
+    try:
+        timeout = confirm_timeout_policy.parse_timeout_argument(arguments)
+    except confirm_timeout_policy.ConfirmTimeoutError:
+        return None  # Explicit timeout errors remain owned by the timed admission.
+    if (timeout is not None) != timed:
+        return None
+    repeated = False
+    try:
+        labels = confirm_choice_policy.parse_selection(arguments, None, control_words=CONFIRM_CONTROL_WORDS)
+    except confirm_choice_policy.ChoiceError as exc:
+        if str(exc) != "duplicate_option_labels":
+            return None  # The existing nonliteral behavior is outside this bounded path.
+        labels = confirm_choice_policy.parse_selection(arguments, None, control_words=CONFIRM_CONTROL_WORDS,
+                                                        allow_repeated_labels=True)
+        repeated = len(set(labels)) != len(labels)
+        if not repeated:
+            return None  # Case aliases alone are not repeated literal items.
+    if not labels or (timed and not repeated):
+        return None
+    try:
+        aisop_parse.validate_confirmation_receiver_gaps(step["text"])
+        receiver = declared.get("store")
+        confirm_choice_policy.parse_selection(arguments, receiver, control_words=CONFIRM_CONTROL_WORDS,
+                                              allow_repeated_labels=repeated)
+        if not confirm_choice_policy.same_literal_prompt(arguments, gate["question"]):
+            raise confirm_choice_policy.ChoiceError("menu_must_match_native_question")
+        verified = confirm_choice_policy.verify_menu(labels, gate["options"], control_words=CONFIRM_CONTROL_WORDS,
+                                                     allow_repeated_labels=repeated)
+    except (aisop_parse.AisopFormatError, confirm_choice_policy.ChoiceError) as exc:
+        raise EngineError("CONFIRM_ARGUMENT_ERROR", str(exc), field=f"steps.{step['key']}") from exc
+    selection = {"step": step["key"], "store": receiver, "native_labels": verified}
+    if repeated:
+        selection["number_repeated_labels"] = True
+    if assertion_tail:
+        selection["assertion_step"] = assertion_tail
+    return selection
+
+
+def _accepted_assertion_cache(store, index, entry, visit, node_entry):
+    pin = node_entry.get("cache_sha256")
+    if not pin:
+        return None
+    path = _cache_path_for(store, index, entry, visit)
+    if store.exists_path(path):
+        raw = store.read_bytes(path)
+        if sha256_bytes(raw) == pin:
+            return strict_loads(raw.decode("utf-8"))
+    raise EngineError("CONTINUATION_EVIDENCE_CHANGED", "the accepted confirmation pause is missing or changed",
+                      field="evidence")
+
+
+def _confirmation_assertion_answer(events, trace_id, answer):
+    if answer is None or answer.get("answered_by") != "host" or answer.get("resolution_kind") != "chosen":
+        return False
+    matched = [row for row in events if row.get("kind") == "gate_answer"
+               and row.get("question_id") == answer["question_id"]]
+    fields = ("node", "visit", "resolution_kind", "answered_at", "answered_by", "chosen_intent")
+    return (len(matched) == 1 and matched[0].get("trace_id") == trace_id
+            and all(matched[0].get(key) == answer[key] for key in fields))
+
+
+def _confirmation_assertion_safety_answer(store, answer, qid, *, consumed):
+    if answer is None or answer.get("question_id") != qid or answer.get("chosen_intent") != "continue":
+        return False
+    record = store.read_json(store.gate_path(qid))
+    return (record.get("question_id") == qid and record.get("source") == hsaw_gate.GATE_SOURCE
+            and record.get("chosen_intent") == "continue" and record.get("resolution_kind") == "chosen"
+            and record.get("answered_at") == answer["answered_at"] and record.get("answered_by") == "host"
+            and record.get("consumed_by_commit") is consumed)
+
+
+def _confirmation_assertion_origin(store, trace, events, qid, prior_cache, pending_answer):
+    continuation = prior_cache.get("continuations") or []
+    if not continuation:
+        return pending_answer if pending_answer and pending_answer["question_id"] == qid else None
+    original_answer = None
+    expected_qid = qid
+    for row in continuation:
+        machine = row["machine"]
+        answer = row.get("gate_answer")
+        if (not machine.get("hsaw") or not machine.get("paused_gate") or answer is None
+                or answer.get("question_id") != expected_qid
+                or not _confirmation_assertion_answer(events, trace, answer)):
+            return None
+        if original_answer is None:
+            original_answer = answer
+        elif not _confirmation_assertion_safety_answer(store, answer, expected_qid, consumed=True):
+            return None
+        expected_qid = machine["paused_gate"]
+    if (not _confirmation_assertion_answer(events, trace, pending_answer)
+            or not _confirmation_assertion_safety_answer(store, pending_answer, expected_qid, consumed=False)):
+        return None
+    return original_answer
+
+
+def _resume_confirmation_assertion(store, index, view, prior_cache, pending_answer):
+    """Check the pinned pause, using the accepted choice across a native safety pause."""
+    if prior_cache is None:
+        return None
+    proof = prior_cache["machine"].get("native_confirmation_assertion")
+    if proof is None:
+        return None
+    qid = prior_cache["machine"]["paused_gate"]
+    original_menu = prior_cache["payload"]["gate"]
+    expected = _fixed_native_selection(view, original_menu, timed=False, allow_assertion_tail=True)
+    events = _read_ledger(store)
+    trace = index["trace_id"]
+    if (not ledger_errors(events) and expected is not None
+            and expected.pop("assertion_step", None) == proof["step"]
+            and _canonical_digest(expected) == proof["selection_sha256"]):
+        choice = _confirmation_assertion_origin(store, trace, events, qid, prior_cache, pending_answer)
+        if _confirmation_assertion_answer(events, trace, choice):
+            record = store.read_json(store.gate_path(qid))
+            binding = choice.get("native_confirmation_binding")
+            chosen = expected["native_labels"].get(choice["chosen_intent"])
+            menu_fields = ("question", "options", "closing", "recommendation", "advice", "explanation")
+            if (type(chosen) is str and binding == {"name": expected["store"], "value": chosen, "step": expected["step"]}
+                    and record.get("source") == "sys_io_call" and record.get("kind") == "confirm"
+                    and record.get("chosen_intent") == choice["chosen_intent"]
+                    and record.get("consumed_by_commit") is bool(prior_cache.get("continuations"))
+                    and _native_confirmation_binding(record) == binding
+                    and all(record.get(key) == original_menu.get(key) for key in menu_fields)):
+                return {"steps": [expected["step"], proof["step"]], "binding": binding}
+    raise EngineError("HUMAN_REPLY_BINDING_INVALID", "The assertion requires the original native confirmation choice.",
+                      field="gate")
+
+
+def _confirmation_window(store, view, payload, mixed_gate, *, native_argument_failure=False,
+                         empty_selection=None, timed_repeated_selection=None):
+    """Admission for the one supported native timed confirm on this occurrence."""
+    if view is None:
+        return None
+    timed = []
+    for step in view["steps"]:
+        declared = step.get("sys")
+        if declared and declared["name"] == "sys.io.confirm":
+            try:
+                timeout = confirm_timeout_policy.parse_timeout_argument(declared["args"])
+            except confirm_timeout_policy.ConfirmTimeoutError as exc:
+                if (not isinstance(exc, confirm_timeout_policy.MissingTimeoutValue)
+                        or not native_argument_failure or len(view["steps"]) != 1 or mixed_gate
+                        or payload["gate"].get("conditional_reply")):
+                    raise EngineError("CONFIRM_ARGUMENT_ERROR", exc.reason, field=f"steps.{step['key']}") from exc
+                timeout = exc
+            if timeout is not None:
+                timed.append((step, timeout))
+    if not timed:
+        return None
+    required = [gate for gate in view["gate_sources"] if gate["required"]]
+    if (mixed_gate or len(timed) != 1 or len(required) != 1
+            or required[0]["source"] != "sys_io_call" or required[0]["kind"] != "confirm"
+            or required[0]["step"] != timed[0][0]["key"]
+            or payload["gate"].get("conditional_reply")):
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "ambiguous or unsupported timed confirmation gate",
+                          field="gate")
+    selected_step, timeout = timed[0]
+    step, declared = selected_step["key"], selected_step["sys"]
+    receiver = declared.get("store")
+    try:
+        aisop_parse.validate_confirmation_receiver_gaps(selected_step["text"])
+    except aisop_parse.AisopFormatError as exc:
+        raise EngineError("CONFIRM_ARGUMENT_ERROR", str(exc), field=f"steps.{step}",
+                          expected="ASCII SP/TAB only between ')' and '->' and between '->' and the receiver") from exc
+    authored_selection = empty_selection if empty_selection is not None else timed_repeated_selection
+    if authored_selection is not None:
+        approval_labels = authored_selection["native_labels"]
+    else:
+        approval_labels = None
+        try:
+            choices = confirm_choice_policy.parse_selection(declared["args"], receiver,
+                                                             control_words=CONFIRM_CONTROL_WORDS)
+            if choices is not None:
+                if not confirm_choice_policy.same_literal_prompt(declared["args"], payload["gate"]["question"]):
+                    raise confirm_choice_policy.ChoiceError("menu_must_match_native_question")
+                approval_labels = confirm_choice_policy.verify_menu(
+                    choices, payload["gate"]["options"], control_words=CONFIRM_CONTROL_WORDS)
+        except confirm_choice_policy.ChoiceError as exc:
+            raise EngineError("CONFIRM_ARGUMENT_ERROR", str(exc), field=f"steps.{step}") from exc
+    if isinstance(timeout, confirm_timeout_policy.MissingTimeoutValue):
+        raise _ConfirmationPrewaitError(step, timeout.reason) from timeout
+    adapter = confirm_clock.active_for(store.cache_dir)
+    bindings = adapter.bindings if adapter else None
+    try:
+        duration = confirm_timeout_policy.resolve_timeout_ns(timeout, own_values=bindings)
+    except confirm_timeout_policy.ConfirmTimeoutError as exc:
+        if native_argument_failure and exc.reason in ("timeout_binding_missing", "timeout_range", "timeout_type"):
+            raise _ConfirmationPrewaitError(step, exc.reason) from exc
+        raise EngineError("CONFIRM_ARGUMENT_ERROR", exc.reason, field=f"steps.{step}") from exc
+    if adapter is None:
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "qualified same-process confirmation adapter required",
+                          field=f"steps.{step}")
+    try:
+        adapter.sample()
+    except confirm_clock.ClockReadingError as exc:
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", str(exc), field=f"steps.{step}") from exc
+    window = {"step": step, "store": receiver, "domain": adapter.domain, "duration_ns": str(duration),
+              "start_ns": None, "deadline_ns": None, "decision_ns": None, "terminal_reason": None}
+    if approval_labels is not None:
+        window["native_labels"] = approval_labels
+    if timed_repeated_selection is not None:
+        window["number_repeated_labels"] = True
+    return window
+
+
+def _check_confirmation_guard(operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except confirmation_guard.GuardError as exc:
+        raise EngineError("CONFIRM_HOST_PROOF_REQUIRED", str(exc), field="gate") from exc
+
+
+def _require_confirmation_guard_host(store, index, program, run_input):
+    owner = _check_confirmation_guard(confirmation_guard.require_host, store, index, program)
+    if owner is not None:
+        actual = _check_confirmation_guard(confirmation_guard.user_digest, run_input.get("user_message"))
+        if actual != owner.input_sha256:
+            raise EngineError("CONFIRM_HOST_PROOF_REQUIRED", "original native request bytes changed", field="gate")
+    return owner
+
+
+def _verify_confirmation_guard(store, index, record, *, program=None, claim=False):
+    run_input = _read_run_input(store)
+    if program is None:
+        program = _load_routed_program(run_input)
+    if index["run_state"] == "WAITING_USER" and record["question_id"] != index["gate"]["question_id"]:
+        raise EngineError("CONFIRM_HOST_PROOF_REQUIRED", "the guarded question no longer matches the current gate",
+                          field="question_id")
+    owner = _require_confirmation_guard_host(store, index, program, run_input)
+    entry = _catalog_entry(index, index["current"]["name"])
+    _check_confirmation_guard(confirmation_guard.verify, store, index, program, entry, record, claim=claim)
+    return owner
+
+
+def _owned_integrity_stop(store, index, record):
+    """Recognize the landed engine stop, which never answers a business confirmation."""
+    if record is None or not record.get("program_drift") or "guarded_confirmation" in record:
+        return False
+    gate, current = index["gate"], index["current"]
+    qid = gate.get("question_id")
+    if (index["run_state"] != "WAITING_USER" or gate.get("source") != "hsaw_doubt"
+            or gate.get("kind") != "choice" or record.get("node") != current["name"]
+            or record.get("visit") != current["visit"] or record.get("presented_at") != gate.get("presented_at")
+            or not isinstance(qid, str)):
+        return False
+    zh = str(index.get("user_language", "")).startswith("zh")
+    return (program_guard._drift_record(record, qid, zh) and program_guard._bound_target(store, record)
+            and any(row.get("question_id") == qid and row.get("source") == "hsaw_doubt"
+                    and row.get("answer_ref") == f"_gate.{qid}.json" for row in gate["history"])
+            and any(row.get("question_id") == qid and row.get("minted_at") == gate["presented_at"]
+                    for row in index["tickets"])
+            and {"node": current["name"], "code": "PROGRAM_DRIFT_DETECTED",
+                 "text": f"Frozen before further execution; evidence _gate.{qid}.json"} in index["anomalies_summary"])
+
+
+def _check_confirmation_guard_record(store, index, record, *, program=None):
+    marked = record is not None and "guarded_confirmation" in record
+    if program is None:
+        run_input = _read_run_input(store)
+        if not marked and not (run_input.get("routed") or {}).get("guarded_confirmation_required"):
+            return False
+        if not marked and _owned_integrity_stop(store, index, record):
+            return False
+        program = _load_routed_program(run_input)
+    entry = _catalog_entry(index, index["current"]["name"])
+    required = _check_confirmation_guard(confirmation_guard.location, program, entry)
+    if not (marked or required):
+        return False
+    if record is None or record.get("guarded_confirmation") is None:
+        raise EngineError("CONFIRM_HOST_PROOF_REQUIRED", "the native guard receipt is missing", field="gate")
+    _verify_confirmation_guard(store, index, record, program=program)
+    return True
+
+
+def _check_waiting_confirmation_guard(store, index, *, program=None):
+    question_id = index["gate"].get("question_id")
+    record = (store.read_json(store.gate_path(question_id))
+              if question_id and store.exists_path(store.gate_path(question_id)) else None)
+    _check_confirmation_guard_record(store, index, record, program=program)
+
+
+def _timed_option_explanation(index, gate, window, *, empty_choices):
+    explanation = gate.get("explanation")
+    if (empty_choices or window.get("native_labels") is None
+            or not any(row["label"].strip().lower() in CONFIRM_CONTROL_WORDS for row in gate["options"])):
+        return explanation
+    zh = str(index.get("user_language") or "").startswith("zh")
+    instruction = (
+        "单独输入拒绝或终止命令仍执行相应控制动作。要选择同名选项，请用其编号或非控制意图。"
+        if zh else
+        "A bare refusal or stop command keeps its control meaning. To select a row with such a label, "
+        "use its displayed number or non-control intent."
+    )
+    return explanation + "\n" + instruction
+
+
+def _pause_with_gate(store, index, entry, visit, payload, node_entry, view, machine_dispatch: dict | None = None, pending_answer: dict | None = None, executor_mode: dict | None = None, *, program=None, source_proof=None, anomalies=None, hsaw: dict | None = None, route_binding: dict | None = None, settle_explicit_argument_failure=False, empty_selection=None, untimed_selection=None, timed_repeated_selection=None, input_selection=None) -> dict:
     from . import public_path_text
     public_path_text.validate(payload,anomalies)
+    window = _confirmation_window(
+        store, view, payload, bool(hsaw_gate.freeze_items(hsaw["items"])) if hsaw else False,
+        native_argument_failure=settle_explicit_argument_failure, empty_selection=empty_selection,
+        timed_repeated_selection=timed_repeated_selection)
     now = now_iso()
     qid = f"q{len(index['gate']['history']) + 1:03d}-{secrets.token_hex(4)}"
     gs = _gate_summary(view["gate_sources"]) if view else {"source": "router_candidates", "kind": "choice", "prompt_text": None}
@@ -9459,6 +11005,9 @@ def _pause_with_gate(store, index, entry, visit, payload, node_entry, view, mach
     hsaw_freeze = hsaw_gate.freeze_items(hsaw["items"]) if hsaw else []   # alpha.87 (doc 193 §4): the sovereignty doubt gate
     if hsaw_freeze:
         gs = {"source": hsaw_gate.GATE_SOURCE, "kind": "choice", "prompt_text": None}
+    proof = _check_confirmation_guard(
+        confirmation_guard.stage, store, index, program, entry, payload["gate"], qid,
+        mixed=bool(hsaw_freeze or window is not None), actor=(machine_dispatch or {}).get("actor"))
     hsaw_events = list(hsaw["events"]) if hsaw else []
     if hsaw_freeze:
         hsaw_events.append(hsaw_gate.gate_opened_event(entry["name"], visit, qid, [it["id"] for it in hsaw["machine"]["items"] if it["disposition"] == "FREEZE_NOW"], now))
@@ -9468,13 +11017,34 @@ def _pause_with_gate(store, index, entry, visit, payload, node_entry, view, mach
               "advice": payload["gate"].get("advice"), "explanation": payload["gate"].get("explanation"),   # alpha.28 GA
               "presented_at": now, "delivered_at": None, "answered_at": None, "answer_text": None,
               "resolution_kind": None, "chosen_intent": None, "chosen_label": None, "consumed_by_commit": False}
+    if input_selection is not None:
+        record["native_input"] = input_selection
     if route_binding is not None:
         record['route_binding'] = route_binding
+    assertion_proof = None
+    if window is None:
+        selection = empty_selection if empty_selection is not None else untimed_selection
+        if selection is not None:
+            selection = dict(selection)
+            assertion_step = selection.pop("assertion_step", None)
+            if assertion_step:
+                assertion_proof = {"step": assertion_step, "selection_sha256": _canonical_digest(selection)}
+            record["untimed_selection"] = selection
+            record["untimed_confirmation"] = {"step": selection["step"], "ready_at": None, "terminal_reason": None}
+    if window is not None:
+        record["confirmation_window"] = window
+        record["explanation"] = _timed_option_explanation(
+            index, record, window, empty_choices=empty_selection is not None)
+    if proof is not None:
+        record["guarded_confirmation"] = proof
     if payload['gate'].get('conditional_reply'):
         decl = conditional_reply.declaration(payload['gate']['conditional_reply'], view,
                 business=entry['kind'] in ('business', 'sub'), source=gs['source'])
         if decl:
             record['conditional_reply'] = copy.deepcopy(decl)
+    if window is not None:
+        from . import original_pause_owner
+        original_pause_owner.mark_native_record(store, index, record)
     if hsaw_freeze:   # alpha.87: the gate record names its items and the resume boundary
         record["hsaw"] = {"category": hsaw_freeze[0]["category"], "item_ids": [it["id"] for it in hsaw["machine"]["items"] if it["disposition"] == "FREEZE_NOW"]}
         if hsaw.get('finding_only_intents'):record['hsaw']['finding_only_intents']=hsaw['finding_only_intents']
@@ -9493,6 +11063,8 @@ def _pause_with_gate(store, index, entry, visit, payload, node_entry, view, mach
                "artifacts": [], "logical_tool_calls": len(payload["evidence"]["tool_calls"]), "assertion_failed": False, "paused_gate": qid,
                "dispatch": machine_dispatch, "execution_mode": executor_mode,
                "engine_anomalies": anomalies if anomalies is not None else evidence_views.evidence_anomalies(payload)}
+    if assertion_proof:
+        machine["native_confirmation_assertion"] = assertion_proof
     _, review_owner = _self_dispatch(index, entry, visit)
     if review_owner and review_owner.get('review_binding'):
         machine['review_binding'] = copy.deepcopy(review_owner['review_binding'])
@@ -9508,6 +11080,8 @@ def _pause_with_gate(store, index, entry, visit, payload, node_entry, view, mach
     if hsaw:
         machine['hsaw'] = hsaw['machine']   # alpha.87
     from . import partial_commit
+    if proof is not None:
+        _verify_confirmation_guard(store, index, record, program=program, claim=True)
     partial_commit.prepare(store, index, entry, visit,
         dict(payload=payload, machine=machine, gate_answer=pending_answer), pause_record=record,
         hsaw_events=hsaw_events, shared_events=hsaw['events'] if hsaw else ())
@@ -9532,6 +11106,7 @@ def _finish_pause(store, index, entry, visit, payload, cache_path, machine, reco
     shown. The menu is written, with the same name and bytes, at the main executor's waiting serve (_show_unshown_gate:
     ledger decisions 189 and 193 - the main executor calls next-node before presenting the returned gate, in every host);
     until then a message to the gate is no answer (answer_gate, _not_shown)."""
+    guarded = _check_confirmation_guard_record(store, index, record)
     qid, now = record['question_id'], record['presented_at']
     machine_dispatch = machine.get('dispatch')
     node_entry = index['nodes'][_node_key(entry['name'], visit)]
@@ -9539,14 +11114,19 @@ def _finish_pause(store, index, entry, visit, payload, cache_path, machine, reco
     if hsaw_events:   # alpha.87
         hsaw_gate.append_events(index, hsaw_events)
         _hsaw_ledger_append(store, index, shared_events)
-    _ledger_append(store, index, _ledger_commit_event(index, entry, visit, len(store.read_json(cache_path).get("continuations") or []), payload, machine,
-                                                     kind="pause", question_id=qid))
+    event = _ledger_commit_event(index, entry, visit, len(store.read_json(cache_path).get("continuations") or []),
+                                 payload, machine, kind="pause", question_id=qid)
+    if record.get("native_input") is not None:
+        event["native_input_sha256"] = _canonical_digest(record["native_input"])
+    _ledger_append(store, index, event)
     dispatch_result = _apply_dispatch_commit(store, index, entry, visit, machine_dispatch, paused=True,
         at=machine['committed_at'] if dispatch_lifecycle.replacement_accounting(index) else None)
     _write_index(store, index)
     # docs/05SoulRun 90 round 5 (problem 95, ledger decision 185): the menu is the mark of a gate shown (_unshown_stop), so it
     # is written after the ⏸ node info: a process that dies before it leaves a gate not yet shown, which takes no answer and
     # which the main executor's next-node publishes (_show_unshown_gate) - never a menu without its node info
+    if guarded:
+        _verify_confirmation_guard(store, index, record)
     wait_block = _pause_block(store, index, entry, visit, payload, node_entry, machine_dispatch, qid, now)   # alpha.25
     prompt = render.menu_block(record, user_language=index.get("user_language"))   # alpha.24: robot envelope
     menu = f"menu.{qid}.txt"
@@ -9554,6 +11134,8 @@ def _finish_pause(store, index, entry, visit, payload, cache_path, machine, reco
         # main executor's next-node before it presents the returned gate; a host return is not presentation
         menu_ref = _menu_ref(store, menu, prompt)
     else:
+        if guarded:
+            _verify_confirmation_guard(store, index, record)
         store.write_public(menu, prompt)
         menu_ref = _ref(store, menu)
     _, scope = _self_dispatch(index, entry, visit)
@@ -9562,6 +11144,8 @@ def _finish_pause(store, index, entry, visit, payload, cache_path, machine, reco
         dispatch_scope.append_ref(scope, menu_ref)
         dispatch_result.update(dispatch_scope.view(scope))
         _write_index(store, index)
+    if guarded:
+        _verify_confirmation_guard(store, index, record)
     return {"status": "WAITING_USER", "node": entry["name"], "run_state": "WAITING_USER",
             "gate": {"question_id": qid, "public_prompt": prompt, "public_prompt_ref": menu_ref},   # alpha.27 R1
             "public_block": wait_block, "public_block_ref": _pause_ref(store, qid), "public_plan_next": None, "errors": [], "next": None,
@@ -9613,8 +11197,10 @@ def _apply_commit_to_index(store, index, run_input, program, entry, visit, paylo
     node_entry["elapsed_ms"] = _ms_between(node_entry["ready_at"], committed_at)
     node_entry["human_wait_ms"] = node_entry["human_wait_ms"] or 0
     node_entry["active_elapsed_ms"] = _active_elapsed_ms(node_entry, committed_at)
-    node_entry["artifacts"] = machine.get("artifacts", [])
-    node_entry["sources_count"] = len(payload["evidence"]["sources"])
+    retained_prefix = (machine.get("module_load_failure") or {}).get("prefix_cache_sha256")
+    if not retained_prefix:
+        node_entry["artifacts"] = machine.get("artifacts", [])
+        node_entry["sources_count"] = len(payload["evidence"]["sources"])
     counts = _node_evidence(cache)["counts"]
     node_entry["logical_tool_calls"] = counts["declared_entries"]
     node_entry["cache_sha256"] = sha256_bytes(RunStore.read_bytes(cache_path))
@@ -9641,8 +11227,10 @@ def _apply_commit_to_index(store, index, run_input, program, entry, visit, paylo
         index["anomalies_summary"].append({"node": entry["name"], "code": "REVISIT_OBSERVED",
                                           "text": f"{revisit['target']} visit {revisit['target_visit']}; no repair authorization inferred from this observation"})
     view = _view_for(program, entry)
-    if view and view["reserved"].get("output_mapping"):
-        index["context"][str(view["reserved"]["output_mapping"])] = payload["output"]
+    if view and view["reserved"].get("output_mapping") and not any(f.get('call_binding') for f in index['call_stack']):
+        protocol = program.docs[view["file"]].system.get("protocol")
+        if status != "FAIL" or protocol != "AISOP V1.0.0":
+            index["context"][str(view["reserved"]["output_mapping"])] = payload["output"]
     if view:
         first_assert = view["steps"][0]["assert"] if view["steps"] and view["steps"][0]["assert"] else None
         if first_assert and first_assert["required"]:
@@ -9667,8 +11255,12 @@ def _apply_commit_to_index(store, index, run_input, program, entry, visit, paylo
     elif entry["name"] in ACCOUNTING_NODES:   # alpha.45: the execution report is committed; the answer node `Engine.final-answer` follows
         index["semantics"] = copy.deepcopy(payload.get("semantics"))
         _set_current(index, _planned_next(index, entry)["name"])
+    elif (pre.get("native_serial_convergence") or {}).get("next") is not None:
+        from . import native_serial_convergence
+        native_serial_convergence.advance(index, entry, pre[native_serial_convergence.KEY])
     else:
-        _advance_after_business(store, index, program, entry, view, payload, status, frame_closed_at=frame_closed_at)
+        _advance_after_business(store, index, program, entry, view, payload, status,
+                                frame_closed_at=frame_closed_at, recovered=recovered)
     _ledger_append(store, index, _ledger_commit_event(index, entry, visit, len(cache.get("continuations") or []), payload, machine, kind="commit"))   # alpha.22 E2
     if index["run_state"] in TERMINAL_STATES and index.get("accounting"):   # finalized in this transition: close the ledger, write the evidence block (E7)
         _close_evidence(store, index, committed_at, final_evidence, preserved_sha256=preserved_evidence_sha256)
@@ -9733,7 +11325,7 @@ def _advance_after_match(store, index, run_input, pre) -> None:
     snap, program, analysis = pre["snap"], pre["program"], pre["analysis"]
     # Choose once, after package selection and before preflight; reloads consume this machine-owned choice.
     no_agent = program.loading_mode == 'node' and not _host_has_agent_tool(index)
-    if no_agent:
+    if no_agent and not _native_aisp_entry_agents(program):
         program.runtime_loading_mode = 'normal'
         rows, _ = dispatch_budget.requirements(program)
         zh = str(index.get('user_language')).startswith('zh')
@@ -9757,6 +11349,10 @@ def _advance_after_match(store, index, run_input, pre) -> None:
     index["route"].update({"package": snap["package"], "decided_at": now})
     run_input["routed"] = {"dir": snap["dir"], "entry_file": snap["entry_file"],
                            "execution_loading_mode": program.execution_loading_mode}
+    if 'aisp_read_only_resources' in pre:
+        run_input['routed']['aisp_read_only_resources'] = pre['aisp_read_only_resources']
+    if pre.get("guarded_confirmation_required"):
+        run_input["routed"]["guarded_confirmation_required"] = True
     _write_run_input(store, run_input)
     if analysis["fatal_count"]:
         _terminate(index, kind="fatal", by="engine", reason="program load checks failed (PROGRAM_INVALID)")
@@ -9779,17 +11375,60 @@ def _advance_after_setup(index, pre) -> None:
     _set_current(index, pre["catalog"][2]["name"])
 
 
-def _advance_after_business(store, index, program, entry, view, payload, status, *, frame_closed_at=None) -> None:
+def _bound_close_spec(index, program, entry, view, payload, status, *, chosen=None):
+    """Describe the receipt-bearing transition without a write, shared with journal recovery."""
+    frame = _frame_of(index, entry)
+    binding = (frame or {}).get('call_binding')
+    if not binding:
+        return None
+    graph = _graph_for(program, entry)
+    if status == 'FAIL':
+        hard = hsaw_gate.hard_fail_items(payload.get('hsaw_items'))
+        handler = None if hard else _error_handler(view, payload, index, entry)
+        if handler and handler in graph['nodes'] and graph['node_types'].get(handler) != 'end':
+            return None
+        return ('FAIL', None, None)
+    if chosen is None:
+        chosen = payload.get('next_hint') or _default_successor(program, view, _planned_next(index, entry), in_frame=True)
+    terminals = binding['terminals']
+    bare = _bare(entry)
+    if bare in terminals or chosen in terminals and not terminals[chosen]:
+        if status != 'PASS':
+            return ('DEGRADED', None, None)
+        terminal = bare if bare in terminals else chosen
+        return ('PASS', terminal, index['current']['visit'] if terminals[terminal] else None)
+    if chosen is None or graph['node_types'].get(chosen) == 'end' and chosen not in terminals:
+        return ('FAIL', None, None)
+    return None
+
+
+def _advance_after_business(store, index, program, entry, view, payload, status, *, frame_closed_at=None, recovered=False) -> None:
     """Cursor advance after a business or sub node commit; identical rules at every depth (doc 05 §4.2)."""
     graph = _graph_for(program, entry)
     frame = _frame_of(index, entry)
+    bound = frame.get('call_binding') if frame else None
+    terminals = bound['terminals'] if bound else {}
     ordinal = entry["ordinal"]
     coords = {"parent": frame["parent"], "parent_visit": frame["parent_visit"], "depth": entry["depth"], "order": frame["order"]} if frame else {}
+    if bound:
+        closure = _bound_close_spec(index, program, entry, view, payload, status)
+        if closure:
+            outcome, terminal, terminal_visit = closure
+            reason = None
+            hard = hsaw_gate.hard_fail_items(payload.get('hsaw_items')) if status == 'FAIL' else None
+            if outcome == 'FAIL':
+                reason = (f"HSAW HARD_FAIL at {entry['name']}" if hard else f"{entry['name']} failed to reach its bound terminal.")
+            _close_frame(store, index, frame, status=outcome, reason=reason, closed_at=frame_closed_at,
+                         terminal=terminal, terminal_visit=terminal_visit, recovered=recovered)
+            if hard:
+                _terminate(index, kind='fatal', by='engine', reason=reason)
+            return
     if status == "FAIL":
         hard = hsaw_gate.hard_fail_items(payload.get("hsaw_items"))
         if hard:   # alpha.87 (doc 193): a HARD_FAIL item ends the run; the program's error route is not taken
             if frame:
-                _close_frame(store, index, frame, status="FAIL", reason=f"HSAW HARD_FAIL at {entry['name']}", closed_at=frame_closed_at)
+                _close_frame(store, index, frame, status="FAIL", reason=f"HSAW HARD_FAIL at {entry['name']}",
+                             closed_at=frame_closed_at, recovered=recovered)
             _terminate(index, kind="fatal", by="engine", reason=f"HSAW HARD_FAIL at {entry['name']}: " + "; ".join(str(it.get("title") or "") for it in hard))
             return
         handler = _error_handler(view, payload, index, entry)
@@ -9801,7 +11440,8 @@ def _advance_after_business(store, index, program, entry, view, payload, status,
             return
         if frame:  # unhandled failure inside a sub-graph: the module node decides (its Error clause / error edge)
             _close_frame(store, index, frame, status="FAIL",
-                         reason=f"{entry['name']} FAILED without a handler in the sub-graph ({payload.get('error_type') or 'unspecified'})", closed_at=frame_closed_at)
+                         reason=f"{entry['name']} FAILED without a handler in the sub-graph ({payload.get('error_type') or 'unspecified'})",
+                         closed_at=frame_closed_at, recovered=recovered)
             return
         _terminate(index, kind="assertion" if payload.get("error_type") == "assertion_error" else "fatal", by="engine",
                    reason=f"node {entry['name']} FAILED without error handler ({payload.get('error_type') or 'unspecified'})")
@@ -9810,6 +11450,11 @@ def _advance_after_business(store, index, program, entry, view, payload, status,
     chosen = payload.get("next_hint") or _default_successor(program, view, planned, in_frame=frame is not None)
     is_end = chosen is None or graph["node_types"].get(chosen) == "end"
     if frame:
+        if bound and chosen in terminals:
+            new = program_loader.sub_entry(frame['parent'], entry['depth'], frame['doc'], frame['task'], frame['ns'], chosen, ordinal + 1)
+            _splice(index, ordinal, [new], drop_planned=True)
+            _set_current(index, new['name'], **coords)
+            return
         if is_end:
             _close_frame(store, index, frame, status=None, reason=None, closed_at=frame_closed_at)
             return
@@ -10187,6 +11832,7 @@ def _not_shown(rec) -> dict:
 
 
 def _restore_pause_block(store, index, gate) -> None:
+    _check_confirmation_guard_record(store, index, gate)
     """Rebuild only the accepted pause body, never publish a superseded menu."""
     qid = gate['question_id']
     if _pause_ref(store, qid) is None:
@@ -10208,6 +11854,7 @@ def _show_unshown_gate(store, index, gate) -> None:
     scope's ordered public_refs, under the name this write gives it (_menu_ref)."""
     qid = gate['question_id']
     _restore_pause_block(store, index, gate)
+    _check_confirmation_guard_record(store, index, gate)
     store.write_public(f"menu.{qid}.txt", render.menu_block(gate, user_language=index.get("user_language")))
 
 
@@ -10226,17 +11873,74 @@ def _show_integrity_stop(store, index, rec, question_id, answer_text, by) -> dic
             paused = store.read_json(store.gate_path(question_id))
         except (OSError, ValueError, RunStoreError):
             paused = None
-        if isinstance(paused, dict) and not (paused.get('program_drift') or paused.get('dispatch_block')):
+        guarded = (_read_run_input(store).get("routed") or {}).get("guarded_confirmation_required")
+        if isinstance(paused, dict) and not guarded and not (paused.get('program_drift') or paused.get('dispatch_block')):
             rec['deferred_business_answer'] = dict(question_id=question_id, text_original=answer_text, by=by, at=now_iso())
             _write_json(store.gate_path(rec['question_id']), rec)
     return program_guard.reply(store, index, rec, publish=False)
 
 
+def _require_timed_answer_owner(store, index, question_id):
+    """Fence an active timed answer before a stop can install or journal its input."""
+    active = index["gate"].get("question_id")
+    if index["run_state"] != "WAITING_USER" or not active:
+        return
+    path = store.gate_path(active)
+    if not store.exists_path(path):
+        return  # Leave the ordinary missing-gate and orphan-stop handling in charge.
+    record = store.read_json(path)
+    window = record.get("confirmation_window")
+    if window is None and record.get("program_drift") and record.get("previous_run_state") == "WAITING_USER":
+        prior = (record.get("previous_gate") or {}).get("question_id")
+        if prior and prior == question_id and prior != active:
+            prior_path = store.gate_path(prior)
+            if store.exists_path(prior_path):
+                window = store.read_json(prior_path).get("confirmation_window")
+    if window is not None:
+        _require_confirmation_adapter(store, window)
+
+
 def answer_gate(cache_dir: str | Path, question_id: str, answer_text: str, *, by: str = "host") -> dict:
+    return _answer_gate(cache_dir, question_id, answer_text, by=by)
+
+
+def _answer_guarded_browser(cache_dir, question_id, answer_text, *, witness):
+    if type(witness) is not dict:
+        raise EngineError("CONFIRM_HOST_INPUT_REQUIRED", "the ready guarded menu witness is required", field="gate")
+    return _answer_gate(cache_dir, question_id, answer_text, by="host", guarded_browser_input=witness)
+
+
+def _answer_gate(cache_dir, question_id, answer_text, *, by, guarded_browser_input=None):
     store = RunStore(cache_dir)
+    from . import native_join_children
+    native_join_children.guard_child(store)
     with store.lock():
         index = store.read_index()
         program_guard.assert_run_version(index)
+        try:
+            if guarded_browser_input is not None:
+                binding, guarded, _ = _verified_guarded_browser_input(store, index, question_id,
+                                                                      guarded_browser_input, answering=True)
+                if (type(answer_text) is not str or not re.fullmatch(r"[1-9][0-9]{0,3}", answer_text)
+                        or int(answer_text) > len(guarded["options"])):
+                    raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "submit one numbered guarded choice", field="gate")
+                guarded_browser_input = binding
+            _require_timed_answer_owner(store, index, question_id)
+            if index["run_state"] == "WAITING_USER":
+                if index["gate"]["question_id"] == question_id:
+                    path = store.gate_path(question_id)
+                    if store.exists_path(path):
+                        current = store.read_json(path)
+                        guarded_ready = (current.get("guarded_browser_binding") is not None
+                                         or confirmation_guard.browser_readiness(store, index, question_id) is not None)
+                        if (current.get("host_input_binding") is not None
+                                or (guarded_ready and guarded_browser_input is None)):
+                            raise EngineError("CONFIRM_HOST_INPUT_REQUIRED",
+                                              "answer the witnessed wait through its original Host callback", field="gate")
+                _check_waiting_confirmation_guard(store, index)
+        except EngineError as exc:
+            return {"status": "REJECTED", "question_id": question_id, "run_state": index["run_state"],
+                    "errors": [exc.as_dict()], "help": _HELP.get(exc.code, "")}
         # docs/05SoulRun 90 round 4 (problem 91, ledger decision 184): an engine stop cut off before its index write is installed
         # first, as next-node and node-commit install it (dispatch_budget.reinstall); it is then a stop not yet shown (below)
         dispatch_budget.reinstall(store, index)
@@ -10303,9 +12007,10 @@ def answer_gate(cache_dir: str | Path, question_id: str, answer_text: str, *, by
                 return dict(status='ALREADY_ANSWERED', question_id=question_id, run_state=index['run_state'])
         try:
             program = _load_routed_program(run_input) if index['run_state'] not in TERMINAL_STATES else None
-            return _answer_locked(store, index, program, question_id, answer_text, by)
+            return _answer_locked(store, index, program, question_id, answer_text, by,
+                                  _guarded_browser_input=guarded_browser_input)
         except EngineError as exc:
-            if exc.code == 'PROGRAM_DRIFT_DETECTED':
+            if exc.code == 'PROGRAM_DRIFT_DETECTED' and guarded_browser_input is None:
                 # round 5 (ledger decision 185): opened inside gate-answer, unpublished, as above
                 result = program_guard.pause(store, index, exc, publish=False)
                 rec = program_guard.record(store, index)
@@ -10316,7 +12021,990 @@ def answer_gate(cache_dir: str | Path, question_id: str, answer_text: str, *, by
                     "help": _HELP.get(exc.code, "")}
 
 
+def _answer_admitted_confirmation(cache_dir, proof):
+    """Settle the original process-local arrival through the native answer mutation."""
+    if type(proof) is not confirm_clock._AdmittedAnswer:
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "an original admitted input is required")
+    adapter = confirm_clock.active_for(cache_dir)
+    if adapter is None or not adapter._owns_ordered_answer(proof):
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "the original admitted input is required")
+    from . import dispatch_identity, stop_state
+    store = RunStore(cache_dir)
+    try:
+        # The host Stop lifecycle also takes this run write lock.
+        with store.lock():
+            index = store.read_index()
+            program_guard.assert_run_version(index)
+            try:
+                if stop_state.stop_fence(store.cache_dir) is not None:
+                    raise EngineError("RUN_STOPPED_BY_HUMAN", "The whole-run stop keeps its original authority.")
+                dispatch_budget.reinstall(store, index)
+                _require_timed_answer_owner(store, index, proof.question)
+                record = _timed_wait_record(store, index, proof.question)
+                _require_timed_occurrence(index, record)
+                if (record.get("guarded_confirmation") or record.get("conditional_reply")
+                        or _canonical_digest(record) != proof.gate_sha256
+                        or _unshown_stop(store, index, record)
+                        or program_guard.record(store, index) or dispatch_identity.record(store, index)
+                        or dispatch_budget.record(store, index)):
+                    raise EngineError("CONFIRM_OCCURRENCE_MISMATCH", "the admitted native wait changed")
+                _check_waiting_confirmation_guard(store, index)
+                witness = record.get("host_input_binding")
+                if witness is not None:
+                    _verify_timed_host_input(store, index, record, witness)
+                program = _load_routed_program(_read_run_input(store))
+                return _answer_locked(store, index, program, proof.question, proof.text, "host", _admitted=proof)
+            except EngineError as exc:
+                return {"status": "REJECTED", "question_id": proof.question, "run_state": index["run_state"],
+                        "errors": [exc.as_dict()]}
+    finally:
+        adapter._discard_ordered_answer(proof)
+
+
+def _read_original_wait_menu(store, question):
+    """Read an intact original published menu while the caller locks the run."""
+    from . import menu_history
+    path = store.public_dir / f"menu.{question}.txt"
+    max_bytes = 128 * 1024
+    info = path.lstat()
+    if not _regular_path(path) or not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= max_bytes:
+        raise ValueError("invalid native menu file")
+    menu_history.current_refs(store.cache_dir, path.name)
+    raw = store.read_bytes(path)
+    if not 0 < len(raw) <= max_bytes:
+        raise ValueError("invalid native menu length")
+    return raw.decode("utf-8"), raw
+
+
+def _timed_host_offer(store, index, record):
+    """Read the original timed display under the caller's RunStore lock."""
+    window = record.get("confirmation_window")
+    question = record["question_id"]
+    if (type(window) is not dict or type(window.get("native_labels")) is not dict
+            or record.get("conditional_reply") or record.get("guarded_confirmation")):
+        raise EngineError("CONFIRM_HOST_INPUT_UNSUPPORTED", "this is not an owned fixed timed menu", field="gate")
+    _require_timed_occurrence(index, record)
+    _require_confirmation_adapter(store, window)
+    if (not re.fullmatch(r"q[0-9]{1,16}-[0-9a-f]{8}", question) or record.get("answered_at")
+            or window["terminal_reason"] or window["decision_ns"] is not None):
+        raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the original menu is no longer waiting", field="gate")
+
+    from . import stop_state
+    if stop_state.stop_fence(store.cache_dir) is not None:
+        raise EngineError("RUN_STOPPED_BY_HUMAN", "The whole-run stop keeps its original authority.")
+    try:
+        menu, raw = _read_original_wait_menu(store, question)
+        expected = render.menu_block(record, user_language=index.get("user_language"))
+    except (RunStoreError, OSError, ValueError) as exc:
+        raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the original native menu is unavailable", field="gate") from exc
+    if menu != expected or _load_routed_program(_read_run_input(store)) is None:
+        raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the display or original program no longer matches", field="gate")
+    witness = {"trace_id": index["trace_id"], "question_id": question, "node": record["node"],
+               "visit": record["visit"], "menu_sha256": sha256_bytes(raw)}
+    return {"menu": menu, "witness": witness}
+
+
+def _timed_witness_matches(witness, original):
+    return type(witness) is dict and type(witness.get("visit")) is int and witness == original
+
+
+def _inspect_owned_timed_offer(cache_dir, question_id):
+    store = RunStore(cache_dir)
+    with store.inspection_lock():
+        index = store.read_index()
+        program_guard.assert_run_version(index)
+        if index["run_state"] != "WAITING_USER" or index["gate"]["question_id"] != question_id:
+            return None
+        record = _timed_wait_record(store, index, question_id)
+        offer = _timed_host_offer(store, index, record)
+        bound = record.get("host_input_binding")
+        if bound is None:
+            if record["confirmation_window"]["start_ns"] is not None:
+                raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "an unwitnessed wait cannot gain a Host witness",
+                                  field="gate")
+        elif not _timed_witness_matches(bound, offer["witness"]):
+            raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the original ready menu changed", field="gate")
+        return offer
+
+
+def _verify_timed_host_input(store, index, record, witness, *, starting=False):
+    bound = record.get("host_input_binding")
+    if witness is None:
+        raise EngineError("CONFIRM_HOST_INPUT_REQUIRED", "supply this menu's original Host witness", field="gate")
+    window = record.get("confirmation_window")
+    if ((bound is None and (not starting or window is None or window["start_ns"] is not None))
+            or (bound is not None and not _timed_witness_matches(witness, bound))):
+        raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the witness must match the original ready prompt", field="gate")
+    offer = _timed_host_offer(store, index, record)
+    if not _timed_witness_matches(witness, offer["witness"]):
+        raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the witness does not name this native prompt", field="gate")
+    return offer["witness"]
+
+
+def _verify_owned_timed_ready(cache_dir, question_id, witness):
+    store = RunStore(cache_dir)
+    with store.lock():
+        index = store.read_index()
+        program_guard.assert_run_version(index)
+        record = _timed_wait_record(store, index, question_id)
+        _verify_timed_host_input(store, index, record, witness)
+
+
+def _guarded_browser_offer(store, index):
+    """Read one original protected menu with its process-owned guard and run lock."""
+    from . import dispatch_identity, stop_state
+    from .run_store import os_path
+
+    question = index["gate"].get("question_id")
+    if (index["run_state"] != "WAITING_USER" or type(question) is not str
+            or not re.fullmatch(r"q[0-9]{1,16}-[0-9a-f]{8}", question)):
+        return None
+    record = store.read_json(store.gate_path(question))
+    if not record.get("guarded_confirmation"):
+        return None
+    if record.get("answered_at") or index["gate"].get("answered_at"):
+        raise EngineError("CONFIRM_DECISION_RECORDED", "preserve the original guarded decision", field="gate")
+    if (record.get("confirmation_window") or record.get("untimed_confirmation")
+            or record.get("conditional_reply") or record.get("native_input") is not None
+            or stop_state.stop_fence(store.cache_dir) or program_guard.record(store, index)
+            or dispatch_budget.record(store, index) or dispatch_identity.record(store, index)
+            or dispatch_budget.unindexed_stop(store, index) is not None):
+        raise EngineError("CONFIRM_HOST_INPUT_UNSUPPORTED", "the guarded browser wait is unavailable", field="gate")
+    _require_timed_occurrence(index, record)
+    owner = _verify_confirmation_guard(store, index, record)
+    path = store.public_dir / f"menu.{question}.txt"
+    limit = 128 * 1024
+
+    def read_menu(target):
+        if not _regular_path(target) or not target.is_file() or not 0 < target.stat().st_size <= limit:
+            raise ValueError("invalid native guarded menu")
+        with open(os_path(target), "rb") as stream:
+            return stream.read(limit + 1)
+
+    try:
+        raw = read_menu(path)
+        expected = render.menu_block(record, user_language=index.get("user_language")).encode("utf-8")
+        if len(raw) > limit or raw != expected:
+            raise ValueError("the native guarded menu changed")
+        menu_sha256 = sha256_bytes(raw)
+        if dispatch_lifecycle.replacement_accounting(index):
+            snapshot = store.public_dir / f"menu.{question}.{menu_sha256}.txt"
+            if read_menu(snapshot) != raw:
+                raise ValueError("the guarded menu snapshot changed")
+        text = raw.decode("utf-8")
+    except (RunStoreError, OSError, ValueError) as exc:
+        raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the exact guarded menu is unavailable", field="gate") from exc
+    witness = {"trace_id": index["trace_id"], "question_id": question, "node": record["node"],
+               "visit": record["visit"], "menu_sha256": menu_sha256}
+    binding = {"witness": witness, "scope_sha256": _canonical_digest(record["guarded_confirmation"])}
+    bound = record.get("guarded_browser_binding")
+    owner_ready = confirmation_guard.browser_readiness(store, index, question)
+    digest = _canonical_digest(binding)
+    if bound is None:
+        if (record.get("delivered_at") or index["gate"].get("delivered_at")
+                or owner_ready not in (None, digest)):
+            raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "an unwitnessed delivery cannot gain a guarded witness",
+                              field="gate")
+    elif bound != binding or owner_ready != digest:
+        raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the original ready guarded scope changed", field="gate")
+    return {"menu": text, "witness": witness}, binding, record, owner
+
+
+def _inspect_guarded_browser_offer(cache_dir):
+    store = RunStore(cache_dir)
+    with store.inspection_lock():
+        index = store.read_index()
+        program_guard.assert_run_version(index)
+        offer = _guarded_browser_offer(store, index)
+        return offer[0] if offer is not None else None
+
+
+def _verified_guarded_browser_input(store, index, question_id, witness, *, answering=False):
+    original = _guarded_browser_offer(store, index)
+    if (original is None or type(witness) is not dict or type(witness.get("visit")) is not int
+            or witness != original[0]["witness"] or witness["question_id"] != question_id):
+        raise EngineError("CONFIRM_HOST_INPUT_MISMATCH", "the guarded render witness changed", field="gate")
+    _, binding, record, owner = original
+    if answering and (record.get("guarded_browser_binding") != binding or not record.get("delivered_at")
+                      or record["delivered_at"] != index["gate"].get("delivered_at")):
+        raise EngineError("CONFIRM_NOT_READY", "only the original delivered guarded prompt can receive an answer",
+                          field="gate")
+    return binding, record, owner
+
+
+def _timed_wait_record(store, index, question_id):
+    if index["gate"]["question_id"] != question_id:
+        raise EngineError("GATE_MISMATCH", "this is not the current gate", field="question_id")
+    rec = store.read_json(store.gate_path(question_id))
+    if rec.get("question_id") != question_id:
+        raise EngineError("GATE_MISMATCH", "this gate record disagrees with the current gate", field="question_id")
+    if rec.get("confirmation_window") is None:
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "this gate has no timed confirmation window", field="gate")
+    return rec
+
+
+def _require_timed_occurrence(index, record):
+    question_id = record["question_id"]
+    current = index["current"]
+    ready = any(t["question_id"] == question_id and t["state"] == "READY" for t in index["tickets"])
+    if (index["run_state"] != "WAITING_USER" or index["gate"]["state"] != "WAITING_USER"
+            or index["gate"]["question_id"] != question_id or current["name"] != record["node"]
+            or current["visit"] != record["visit"] or not ready):
+        raise EngineError("CONFIRM_OCCURRENCE_MISMATCH", "timed confirmation has no matching current wait and ticket",
+                          field="question_id")
+
+
+_CONFIRM_TIMEOUT_REASONS = frozenset({"expired", "no_interface", "cancelled", "host_ended"})
+
+
+def _remember_confirmation_failure(index, record, *, error_type, reason, tick):
+    record["confirmation_failure"] = {
+        "schema_version": 1, "trace_id": index["trace_id"], "question_id": record["question_id"],
+        "node": record["node"], "visit": record["visit"], "step": record["confirmation_window"]["step"],
+        "parent_frames": [{"node": frame["parent"], "visit": frame["parent_visit"]}
+                          for frame in index["call_stack"]],
+        "error_type": error_type, "reason": reason, "monotonic_ns": None if tick is None else str(tick),
+    }
+
+
+def _read_confirmation_failure(index, record):
+    fact = record.get("confirmation_failure")
+    if fact is None:
+        return None
+    if record.get("untimed_wait_end") is True:
+        from . import untimed_wait_end
+        return untimed_wait_end.read_failure(index,record)
+    window = record.get("confirmation_window") or {}
+    if (window.get("terminal_reason") in _CONFIRM_TIMEOUT_REASONS and window.get("decision_ns") is None
+            and record.get("answered_at") is None):
+        expected = "confirm_timeout", window["terminal_reason"], window.get("terminal_ns")
+    elif (not window.get("terminal_reason") and record.get("resolution_kind") == "cancel"
+          and record.get("answered_at") and window.get("decision_ns") is not None):
+        expected = "confirm_rejected", "rejected", window["decision_ns"]
+    else:
+        expected = None
+    if (type(fact) is not dict or expected is None
+            or (fact.get("error_type"), fact.get("reason"), fact.get("monotonic_ns")) != expected
+            or fact.get("schema_version") != 1 or fact.get("trace_id") != index["trace_id"]
+            or any(fact.get(name) != record[name] for name in ("question_id", "node", "visit"))
+            or type(record["visit"]) is not int or record["visit"] < 1
+            or not window.get("step") or fact.get("step") != window["step"]
+            or type(fact.get("parent_frames")) is not list
+            or any(type(frame) is not dict or set(frame) != {"node", "visit"}
+                   or not isinstance(frame["node"], str) or type(frame["visit"]) is not int or frame["visit"] < 1
+                   for frame in fact["parent_frames"])
+            or record.get("consumed_by_commit") is not False or window.get("selection_binding") is not None):
+        raise EngineError("CONFIRM_FAILURE_EVIDENCE_INVALID", "confirmation failure disagrees with its original gate",
+                          field="question_id")
+    return fact
+
+
+def _check_confirmation_question_id(question_id):
+    if not isinstance(question_id, str) or re.fullmatch(r"q[0-9]+-[0-9a-f]{8}", question_id) is None:
+        raise EngineError("GATE_MISMATCH", "expected an original native question id", field="question_id")
+
+
+def _retired_confirmation_failure(store, index, question_id):
+    ticket = next((item for item in index["tickets"] if item["question_id"] == question_id), None)
+    if ticket is None or ticket["state"] != "RETIRED":
+        return None
+    record = store.read_json(store.gate_path(question_id))
+    entry = index["nodes"].get(_node_key(record["node"], record["visit"]))
+    if record.get("question_id") != question_id or not entry or entry.get("status") != "FAILED":
+        return None
+    fact = _read_confirmation_failure(index, record)
+    return (fact, record) if fact is not None else None
+
+
+def read_confirmation_failure(cache_dir: str | Path, question_id: str) -> dict | None:
+    """Read a retired timed wait's typed failure without changing its run."""
+    _check_confirmation_question_id(question_id)
+    store = RunStore(cache_dir)
+    with store.lock():
+        index = store.read_index()
+        program_guard.assert_run_version(index)
+        found = _retired_confirmation_failure(store, index, question_id)
+        return found[0] if found is not None else None
+
+
+def _confirmation_failure_route_source(store, index, fact, record):
+    """Read the original paused occurrence and its current matching bound program."""
+    node, visit, qid = (fact[key] for key in ("node", "visit", "question_id"))
+    termination = index.get("run_termination") or {}
+    expected_reason = f"{fact['error_type']}/{fact['reason']} at gate {qid}"
+    if (index["run_state"] not in TERMINAL_STATES or termination.get("resume_prohibited") is not True
+            or termination.get("reason") != expected_reason or index["current"] != {"name": node, "visit": visit}
+            or index["gate"]["state"] != "CLEAR" or index["gate"]["question_id"] != qid):
+        return None, "original_terminal_occurrence_unavailable"
+    entry = next((item for item in index["catalog"] if item["name"] == node), None)
+    frames = index["call_stack"]
+    if (not entry or entry["kind"] not in {"business", "sub"}
+            or fact["parent_frames"] != [{"node": frame["parent"], "visit": frame["parent_visit"]} for frame in frames]
+            or entry["depth"] != len(frames)):
+        return None, "original_frame_unavailable"
+    node_state = index["nodes"][_node_key(node, visit)]
+    if (node_state["visit"] != visit
+            or (not frames and (entry["kind"] != "business" or entry.get("parent") is not None))
+            or (frames and (entry["kind"] != "sub"
+                            or entry.get("parent") != frames[-1]["parent"]
+                            or node_state.get("parent") != frames[-1]["parent"]
+                            or node_state.get("parent_visit") != frames[-1]["parent_visit"]
+                            or entry.get("doc") != frames[-1]["doc"]
+                            or entry.get("task") != frames[-1]["task"]))):
+        return None, "original_frame_unavailable"
+    history = [item for item in index["gate"]["history"]
+               if item["question_id"] == qid and item.get("resolution_kind") != "invalid_retry"]
+    if (len(history) != 1 or history[0]["node"] != node or history[0]["source"] != "sys_io_call"
+            or history[0]["answer_ref"] != f"_gate.{qid}.json"
+            or record.get("source") != "sys_io_call" or record.get("kind") != "confirm"):
+        return None, "original_confirmation_unavailable"
+    try:
+        raw_cache = store.read_bytes(_cache_path_for(store, index, entry, visit))
+        cache_sha = sha256_bytes(raw_cache)
+        if cache_sha != node_state.get("cache_sha256"):
+            return None, "paused_cache_changed"
+        cache = strict_loads(raw_cache.decode("utf-8"))
+        latest = (cache.get("continuations") or [cache])[-1]
+        machine = latest["machine"]
+        if (cache.get("node") != node or cache.get("visit") != visit
+                or machine.get("trace_id") != fact["trace_id"] or machine.get("paused_gate") != qid):
+            return None, "original_confirmation_unavailable"
+        run_input = _read_run_input(store)
+        if run_input.get("program_binding_policy") != 1 or not run_input.get("routed"):
+            return None, "program_binding_unavailable"
+        program = _load_routed_program(run_input)
+        view = _view_for(program, entry)
+        if not any(item.get("required") and item.get("kind") == "confirm"
+                   and item.get("source") == "sys_io_call" and item.get("step") == fact["step"]
+                   for item in view["gate_sources"]):
+            return None, "original_confirmation_unavailable"
+        document = program.docs[entry["doc"]] if entry.get("doc") else program.entry
+        provenance = {"pause_cache_sha256": cache_sha, "document": document.name,
+                      "document_sha256": document.source_sha256, "task": entry.get("task") or "main"}
+    except EngineError as exc:
+        if exc.code == "PROGRAM_DRIFT_DETECTED":
+            return None, "program_drift"
+        return None, "original_route_source_unavailable"
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RunStoreError):
+        return None, "original_route_source_unavailable"
+    return (entry, program, view, provenance), None
+
+
+def _confirmation_route_target(index, entry, program, view, fact):
+    graph = _graph_for(program, entry)
+    handler = _error_handler(view, {"error_type": fact["error_type"]}, index, entry)
+    if not handler:
+        return None, None
+    if not isinstance(handler, str) or handler not in graph["nodes"] or graph["node_types"].get(handler) == "end":
+        return None, "nonexecuting_handler"
+    sibling = _sibling_entry(entry, handler, entry["ordinal"] + 1)
+    rules = view["reserved"].get("on_error")
+    rules = rules if isinstance(rules, dict) else {}
+    source = "exact_type" if fact["error_type"] in rules else "default" if "default" in rules else "error_edge"
+    return {"node": sibling["name"], "kind": sibling["kind"], "source": source,
+            "same_node": sibling["name"] == fact["node"]}, None
+
+
+def inspect_confirmation_failure_route(cache_dir: str | Path, question_id: str) -> dict | None:
+    """Describe a same-frame route proposed by the bound program without applying it."""
+    _check_confirmation_question_id(question_id)
+    store = RunStore(cache_dir)
+    try:
+        store.index_path.stat()
+    except FileNotFoundError:
+        return None
+    with store.inspection_lock():
+        index = store.read_index()
+        program_guard.assert_run_version(index)
+        found = _retired_confirmation_failure(store, index, question_id)
+        if found is None:
+            return None
+        fact, record = found
+        checked, reason = _confirmation_failure_route_source(store, index, fact, record)
+        result = {"status": "unavailable", "applied": False, "failure": fact, "handler": None}
+        if checked is None:
+            return {**result, "diagnostic": reason}
+        entry, program, view, provenance = checked
+        status = "unhandled_subgraph" if entry["kind"] == "sub" else "no_handler"
+        result.update(status=status, provenance=provenance)
+        handler, diagnostic = _confirmation_route_target(index, entry, program, view, fact)
+        if diagnostic:
+            return {**result, "diagnostic": diagnostic}
+        if handler is not None:
+            return {**result, "status": "route_candidate", "handler": handler}
+        return result
+
+
+def _confirmation_retry_event(index):
+    """The current visit has been allocated, but its fresh native wait has not opened."""
+    events = index.get("revisit_events") or ()
+    if not events or index["run_state"] != "RUNNING" or index["gate"]["state"] != "CLEAR":
+        return None
+    event = events[-1]
+    if (event["reason"] == "confirmation_retry"
+            and index["current"] == {"name": event["target"], "visit": event["target_visit"]}
+            and index["gate"]["question_id"] == event["source_gate_ref"]):
+        return event
+    return None
+
+
+def _confirmation_retry_payload(store, index, entry, record):
+    """Load the exact pause, without carrying its model result or original attempt's reply."""
+    visit = record["visit"]
+    state = index["nodes"][_node_key(entry["name"], visit)]
+    raw = store.read_bytes(_cache_path_for(store, index, entry, visit))
+    if sha256_bytes(raw) != state.get("cache_sha256"):
+        raise EngineError("CONFIRM_FAILURE_EVIDENCE_INVALID", "the original pause changed")
+    cache = strict_loads(raw.decode("utf-8"))
+    if (cache.get("node") != record["node"] or cache.get("visit") != visit or cache.get("continuations")
+            or cache["machine"].get("trace_id") != index["trace_id"]
+            or cache["machine"].get("paused_gate") != record["question_id"]
+            or cache["machine"].get("dispatch") or cache.get("gate_answer")):
+        raise EngineError("CONFIRM_FAILURE_EVIDENCE_INVALID", "the original pause has another execution context")
+    payload = cache["payload"]
+    if any(payload["evidence"].values()) or payload["steps"]["done"] or payload["steps"]["not_applicable"]:
+        raise EngineError("CONFIRM_FAILURE_EVIDENCE_INVALID", "the original pause carries prior work")
+    return {**payload, "output": None, "user_messages": [], "anomalies": []}
+
+
+def _timed_retry_entry(store, index, record):
+    """Qualify an immediate same-step retry for a bound, inline, confirmation-only main node."""
+    if (index.get("call_stack") or record.get("guarded_confirmation") or record.get("hsaw")
+            or record.get("conditional_reply") or record.get("source") != "sys_io_call"
+            or index["program"].get("execution_loading_mode") != "normal"
+            or any((node.get("dispatch") or {}).get("state") in ("ISSUED", "CLAIMED")
+                   for node in index["nodes"].values())):
+        return None
+    entry = _catalog_entry(index, record["node"])
+    if not entry or entry["kind"] != "business":
+        return None
+    run_input = _read_run_input(store)
+    if run_input.get("program_binding_policy") != 1 or not run_input.get("routed"):
+        return None
+    program = _load_routed_program(run_input)
+    view = _view_for(program, entry)
+    policy = view["reserved"].get("retry_policy")
+    if (view["module"] or len(view["steps"]) != 1 or type(policy) is not dict
+            or set(policy) != {"max_attempts"} or type(policy["max_attempts"]) is not int):
+        return None
+    step = view["steps"][0]
+    call = step.get("sys") or {}
+    if (step.get("mixed") or step["key"] != record["confirmation_window"]["step"]
+            or call.get("name") != "sys.io.confirm" or call.get("valid") is not True):
+        return None
+    count, visit = 1, record["visit"]
+    for event in reversed(index.get("revisit_events") or []):
+        if event["reason"] != "confirmation_retry" or event["target"] != record["node"] or event["target_visit"] != visit:
+            break
+        count += 1
+        visit = event["source_visit"]
+    if count >= policy["max_attempts"] or _node_key(entry["name"], record["visit"] + 1) in index["nodes"]:
+        return None
+    _confirmation_retry_payload(store, index, entry, record)
+    return entry
+
+
+def _open_timed_retry(store, index, program, event, agent_ticket):
+    if agent_ticket:
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "the original host must open this confirmation")
+    if not (retired := _retired_confirmation_failure(store, index, event["source_gate_ref"])):
+        raise EngineError("CONFIRM_FAILURE_EVIDENCE_INVALID", "the original wait is not retired")
+    failure, record = retired
+    if failure["node"] != event["source"] or failure["visit"] != event["source_visit"]:
+        raise EngineError("CONFIRM_FAILURE_EVIDENCE_INVALID", "the retry does not match the original wait")
+    _require_confirmation_adapter(store, record["confirmation_window"])
+    entry = _catalog_entry(index, event["target"])
+    payload = _confirmation_retry_payload(store, index, entry, record)
+    view = _view_for(program, entry)
+    empty_selection = None
+    timed_repeated_selection = None
+    window = record["confirmation_window"]
+    repeated = window.get("number_repeated_labels") is True
+    if window.get("native_labels") == {} or repeated:
+        eligible = (program is not None and program.aisp_entry is None
+                    and program.entry.system.get("protocol") == "AISOP V1.0.0"
+                    and program.execution_loading_mode == "normal" and not index["call_stack"]
+                    and entry["kind"] == "business" and entry["depth"] == 0
+                    and _declared_mode(program, entry) == "inline")
+        if repeated:
+            timed_repeated_selection = _fixed_native_selection(view, payload["gate"], timed=True) if eligible else None
+            selection = timed_repeated_selection
+        else:
+            empty_selection = _empty_native_selection(view, payload["gate"], eligible=eligible)
+            selection = empty_selection
+        original_menu = payload["gate"]
+        original_explanation = _timed_option_explanation(index, original_menu, window, empty_choices=not repeated)
+        menu_parts = ("question", "options", "closing", "recommendation", "advice")
+        if (selection is None or any(selection[key] != window[key] for key in ("step", "store", "native_labels"))
+                or any(original_menu.get(key) != record.get(key) for key in menu_parts)
+                or original_explanation != record.get("explanation")):
+            raise EngineError("CONFIRM_FAILURE_EVIDENCE_INVALID", "the original retry menu changed")
+    visit = event["target_visit"]
+    # Claim the retry before publishing any of its writes. An interrupted open
+    # may leave a gate or cache without an index update; its evidence stays put.
+    claim = store.cache_dir / f"_confirmation_retry.{record['question_id']}.json"
+    if store.exists_path(claim):
+        raise EngineError("CONFIRM_RETRY_OPEN_UNPROVEN", "the original retry open requires reconciliation")
+    store.write_json_once(claim, dict(event, trace_id=index["trace_id"]))
+    node_entry = index["nodes"][_node_key(entry["name"], visit)]
+    if node_entry["ready_at"] is None:
+        node_entry["ready_at"] = now_iso()
+    _pause_with_gate(store, index, entry, visit, payload, node_entry, view, program=program,
+                     empty_selection=empty_selection, timed_repeated_selection=timed_repeated_selection)
+
+
+def _ordinary_targets(graph, node):
+    shape = graph["nodes"][node]
+    return [*shape.get("next", ()), *shape.get("branches", {}).values()]
+
+
+def _success_nodes(graph, origin):
+    remaining = _ordinary_targets(graph, origin)
+    seen = set()
+    while remaining:
+        node = remaining.pop()
+        if node not in seen and node in graph["nodes"]:
+            seen.add(node)
+            remaining.extend(_ordinary_targets(graph, node))
+    return seen
+
+
+def _local_literal_call(step):
+    match = aisop_parse.SYS_CALL_RE.fullmatch(step["text"].strip())
+    if (step["mode"] != "sys_call" or step["mixed"] or match is None or match.group(3) is not None):
+        return None
+    name = match.group(1)
+    size = {"sys.io.print": 1, "sys.io.read": 1, "sys.io.write": 2}.get(name)
+    if not size:
+        return None
+    args = confirm_choice_policy.literal_string_arguments(match.group(2) or "")
+    if args is None or len(args) != size:
+        return None
+    return name, args
+
+
+def _local_report_is_distinct(program, entry, graph, success, message):
+    """Qualify concrete normal effects before committing a separate diagnostic."""
+    for node in sorted(success):
+        if graph["node_types"].get(node) == "end":
+            continue
+        normal = _view_for(program, _sibling_entry(entry, node, entry["ordinal"] + 1))
+        if (normal["type"] != "process" or not normal["steps"] or normal["module"] or normal["module_unresolved"]
+                or any(val is not None for val in normal["reserved"].values())):
+            return False
+        for step in normal["steps"]:
+            call = _local_literal_call(step)
+            if call is None or call == ("sys.io.print", [message]):
+                return False
+    return True
+
+
+def _parent_confirmation_report_source(store, index, entry, program, view, fact, record):
+    """Resolve one unopened caller continuation from the original local module entry."""
+    if program.aisp_entry is not None or len(index["call_stack"]) != 1 or entry["kind"] != "sub":
+        return None
+    rules = view["reserved"].get("on_error")
+    if (rules is not None and (not isinstance(rules, dict) or fact["error_type"] in rules or "default" in rules)
+            or view["topology"]["error_target"] is not None or view["reserved"].get("retry_policy") is not None
+            or view["module"] or view["module_unresolved"]):
+        return None
+    frame = index["call_stack"][0]
+    parent = next((row for row in index["catalog"] if row["name"] == frame["parent"]), None)
+    if (not parent or parent["kind"] != "business" or parent["depth"] != 0 or parent.get("parent") is not None
+            or frame["order"] != 0 or frame.get("call_binding")
+            or frame["dir"] != store.frame_dir_rel(parent["name"])):
+        return None
+    parent_visit = frame["parent_visit"]
+    owner = index["nodes"].get(_node_key(parent["name"], parent_visit))
+    if (not owner or owner["status"] != "ACTIVE" or owner.get("visit") != parent_visit
+            or any(owner.get(key) for key in ("serves", "prepares", "cache_sha256", "committed_at", "dispatch",
+                                              "vars", "module_prefix", "artifacts", "logical_tool_calls", "sources_count"))
+            or {"name": parent["name"], "visit": parent_visit} in index["completed"]):
+        return None
+    module = owner.get("module")
+    if (not module or module["state"] != "OPEN" or module["status"] is not None or module["closed_at"] is not None
+            or module["sub_count"] != 0 or module["opened_at"] != frame["entered_at"] or module.get("call_binding")):
+        return None
+    parent_view = _view_for(program, parent)
+    resolved = parent_view["module"]
+    if (not resolved or resolved.get("bound_call") or parent_view["module_unresolved"]
+            or parent_view["nested_module_unavailable"] or parent_view["extra"]
+            or len(parent_view["steps"]) != 1 or parent_view["topology"]["delegate_to"]
+            or parent_view["gate_sources"]
+            or any(value is not None for key, value in parent_view["reserved"].items() if key != "on_error")):
+        return None
+    call = parent_view["steps"][0]
+    if (call["mode"] != "sub_task" or call["mixed"] or not call["sub_task"]
+            or call["sub_task"] != resolved["target"] or call.get("bound_sub_task")
+            or call["text"].strip(" \t\r\n") != f"RUN aisop.{resolved['target']}"):
+        return None
+    if (any(resolved[key] != frame[key] or frame[key] != module[key] for key in ("doc", "task", "ns"))
+            or frame["dir"] != module["dir"] or resolved["entry_node"] != module["entry_node"]
+            or resolved["entry_node"] != _bare(entry) or entry["doc"] != frame["doc"]
+            or entry["task"] != frame["task"]):
+        return None
+    key = _node_key(entry["name"], fact["visit"])
+    children = _frame_children(index, parent["name"], parent_visit)
+    if len(children) != 1 or children[0][0] != key or children[0][1]["order"] != 0:
+        return None
+    _confirmation_retry_payload(store, index, entry, record)
+    manifest_path = store.manifest_path(parent["name"])
+    if not _regular_path(manifest_path):
+        return None
+    raw = store.read_bytes(manifest_path)
+    digest = sha256_bytes(raw)
+    opening = strict_loads(raw.decode("utf-8"))
+    identity = {key: frame[key] for key in ("parent", "parent_visit", "doc", "task", "ns", "dir")}
+    expected = {**identity, "trace_id": index["trace_id"], "engine_version": ENGINE_VERSION,
+                "opened_at": frame["entered_at"], "state": "OPEN", "status": None,
+                "closed_at": None, "sub_count": 0}
+    if (not isinstance(opening, dict) or any(opening.get(k) != v for k, v in expected.items())
+            or module.get("manifest_sha256") not in (None, digest)):
+        return None
+    entries = opening.get("entries")
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+        return None
+    child = entries[0]
+    expected_child = {"id": entry["name"], "node": _bare(entry), "visit": fact["visit"], "order": 0,
+                      "status": "PLANNED", "cache_sha256": None, "logical_tool_calls": 0,
+                      "sources_count": 0, "artifacts": 0, "module": None}
+    if any(k not in child or child[k] != v for k, v in expected_child.items()):
+        return None
+    parent_doc = program.docs[parent["doc"]] if parent.get("doc") else program.entry
+    proof = {"parent_node": parent["name"], "parent_visit": parent_visit,
+             "parent_call_step": call["key"], "parent_document_sha256": parent_doc.source_sha256,
+             "parent_manifest_sha256": digest}
+    return parent, parent_view, proof
+
+
+def _qualify_confirmation_report(store, index, record):
+    """Derive the authorized local diagnostic from the terminal occurrence without writing."""
+    if (index["program"].get("execution_loading_mode") != "normal"
+            or record.get("guarded_confirmation") or record.get("hsaw") or record.get("conditional_reply")):
+        return None
+    fact = _read_confirmation_failure(index, record)
+    if fact is None:
+        return None
+    checked, _ = _confirmation_failure_route_source(store, index, fact, record)
+    if checked is None:
+        return None
+    entry, program, view, provenance = checked
+    if len(view["steps"]) != 1:
+        return None
+    child_graph = _graph_for(program, entry)
+    child_success = _success_nodes(child_graph, _bare(entry))
+    route_entry, route_view, parent_proof = entry, view, {}
+    if index["call_stack"]:
+        child_handler, child_diagnostic = _confirmation_route_target(index, entry, program, view, fact)
+        if child_handler is not None or child_diagnostic:
+            return None
+        proof = _parent_confirmation_report_source(store, index, entry, program, view, fact, record)
+        if proof is None:
+            return None
+        route_entry, route_view, parent_proof = proof
+    handler, _ = _confirmation_route_target(index, route_entry, program, route_view, fact)
+    if handler is None or handler["node"] == route_entry["name"] or handler["kind"] != "business":
+        return None
+    node = handler["node"]
+    graph = _graph_for(program, route_entry)
+    success = _success_nodes(graph, _bare(route_entry)) if parent_proof else child_success
+    if node in success:
+        return None
+    node_state = index["nodes"].get(_node_key(node, 1))
+    if node_state and (node_state["status"] != "PLANNED" or node_state.get("serves")):
+        return None
+    sibling = _sibling_entry(route_entry, node, route_entry["ordinal"] + 1)
+    target = _view_for(program, sibling)
+    topology = target["topology"]
+    next_nodes = topology["next_candidates"]
+    if (target["type"] != "process" or len(next_nodes) != 1 or graph["node_types"].get(next_nodes[0]) != "end"
+            or topology["branches"] or topology["error_target"] or topology["delegate_to"]
+            or target["module"] or target["module_unresolved"] or target["gate_sources"]
+            or len(target["steps"]) != 1 or any(val is not None for val in target["reserved"].values())
+            or target["extra"]):
+        return None
+    step = target["steps"][0]
+    call = _local_literal_call(step)
+    if call is None or call[0] != "sys.io.print":
+        return None
+    message = call[1][0]
+    if (not message or not _local_report_is_distinct(program, route_entry, graph, success, message)
+            or parent_proof and not _local_report_is_distinct(program, entry, child_graph, child_success, message)):
+        return None
+    return {
+        "kind": "native_print", "authority": "none", "question_id": fact["question_id"],
+        "trace_id": fact["trace_id"], "source_node": fact["node"], "source_visit": fact["visit"],
+        "source_step": fact["step"], "error_type": fact["error_type"], "reason": fact["reason"],
+        "handler_node": node, "route_source": handler["source"], "handler_step": step["key"],
+        "message": message, "document_sha256": provenance["document_sha256"],
+        "pause_cache_sha256": provenance["pause_cache_sha256"],
+        "gate_sha256": sha256_bytes(store.read_bytes(store.gate_path(fact["question_id"]))),
+        **parent_proof,
+    }
+
+
+def _settled_confirmation_report(store, index, question_id):
+    report = index.get("confirmation_failure_report")
+    if (report is None or index["run_state"] not in TERMINAL_STATES or report["question_id"] != question_id
+            or report["trace_id"] != index["trace_id"]):
+        return None
+    try:
+        raw = store.read_bytes(store.gate_path(question_id))
+        if sha256_bytes(raw) != report["gate_sha256"]:
+            return None
+        retired = _retired_confirmation_failure(store, index, question_id)
+        if retired is None:
+            return None
+        fact, record = retired
+        if (report["source_node"], report["source_visit"], report["error_type"], report["reason"]) != (
+                fact["node"], fact["visit"], fact["error_type"], fact["reason"]):
+            return None
+        if "source_step" in report and report["source_step"] != fact["step"]:
+            return None
+        if fact["parent_frames"] or "parent_node" in report:
+            if _qualify_confirmation_report(store, index, record) != report:
+                return None
+    except (OSError, RunStoreError, EngineError, program_loader.ProgramError, ValueError, TypeError, KeyError):
+        return None
+    return report
+
+
+def read_confirmation_failure_report(cache_dir: str | Path, question_id: str) -> dict | None:
+    """Read one landed local diagnostic under the same evidence rules as terminal serve."""
+    _check_confirmation_question_id(question_id)
+    store = RunStore(cache_dir)
+    if not store.exists_path(store.index_path):
+        return None
+    with store.inspection_lock():
+        index = store.read_index()
+        program_guard.assert_run_version(index)
+        return _settled_confirmation_report(store, index, question_id)
+
+
+def _settle_timed_failure(store, index, record, *, error_type, reason, allow_recovery=False):
+    if index["run_state"] in TERMINAL_STATES:
+        return _settled_confirmation_report(store, index, record["question_id"])
+    _require_timed_occurrence(index, record)
+    question_id = record["question_id"]
+    message = f"{error_type}/{reason} at gate {question_id}"
+    retry = None
+    if allow_recovery and reason in {"expired", "no_interface"}:
+        try:
+            retry = _timed_retry_entry(store, index, record)
+        except (EngineError, OSError, RunStoreError, KeyError, TypeError, ValueError) as exc:
+            index["anomalies_summary"].append({"node": record["node"], "code": "CONFIRM_RETRY_UNAVAILABLE",
+                                                "text": getattr(exc, "code", "ORIGINAL_PAUSE_UNAVAILABLE")})
+    for ticket in index["tickets"]:
+        if ticket["question_id"] == question_id and ticket["state"] == "READY":
+            ticket["state"] = "RETIRED"
+    index["gate"]["state"] = "CLEAR"
+    index["nodes"][_node_key(record["node"], record["visit"])]["status"] = "FAILED"
+    can_report = allow_recovery and reason in {"expired", "no_interface", "rejected"} and not any(
+        (item.get("dispatch") or {}).get("state") in ("ISSUED", "CLAIMED") for item in index["nodes"].values())
+    close_dispatch_tickets(store, index, message)
+    index["anomalies_summary"].append({"node": record["node"], "code": error_type.upper(), "text": message})
+    if retry:
+        node, visit = retry["name"], record["visit"] + 1
+        window = record["confirmation_window"]
+        if reason == "expired":
+            elapsed_ms = (int(window["deadline_ns"]) - int(window["start_ns"])) // 1_000_000
+            prior = index["nodes"][_node_key(node, record["visit"])]
+            prior["human_wait_ms"] = (prior["human_wait_ms"] or 0) + elapsed_ms
+        index["nodes"][_node_key(node, visit)] = RunStore.new_node_entry(visit)
+        index["current"] = {"name": node, "visit": visit}
+        index["run_state"] = "RUNNING"
+        index.setdefault("revisit_events", []).append(
+            {"source": node, "source_visit": record["visit"], "target": node, "target_visit": visit,
+             "parent": None, "parent_visit": None, "reason": "confirmation_retry", "source_gate_ref": question_id,
+             "policy": "OBSERVE_ONLY_NOT_AUTHORIZATION", "committed_at": now_iso()})
+        _write_index(store, index)
+        return
+    # A general handler requires matching protection at the host dispatch boundary.
+    if error_type == "confirm_rejected":
+        _terminate(index, kind="rejection", by="human", reason=message)
+    else:
+        _terminate(index, kind="timeout" if reason == "expired" else "fatal", by="engine", reason=message)
+    report = None
+    if can_report:
+        try:
+            report = _qualify_confirmation_report(store, index, record)
+            if report is not None:
+                index["confirmation_failure_report"] = report
+        except (EngineError, program_loader.ProgramError, RunStoreError, OSError, ValueError, TypeError, KeyError):
+            index["anomalies_summary"].append({"node": record["node"], "code": "CONFIRM_REPORT_UNAVAILABLE",
+                                                "text": "The native report could not be qualified."})
+    _write_index(store, index)
+    return report
+
+
+def _finish_timed_rejection(store, index, record, *, allow_recovery=False):
+    if index["gate"]["question_id"] != record["question_id"]:
+        raise EngineError("GATE_MISMATCH", "this is not the current gate", field="question_id")
+    fact = _read_confirmation_failure(index, record)
+    if fact is None or fact["error_type"] != "confirm_rejected":
+        raise EngineError("CONFIRM_FAILURE_EVIDENCE_INVALID", "there is no original timed refusal",
+                          field="question_id")
+    report = _settle_timed_failure(store, index, record, error_type=fact["error_type"], reason=fact["reason"],
+                                   allow_recovery=allow_recovery and record.get("confirmation_recovery") is True)
+    result = {"status": "REJECTED_BY_USER", "reason": fact["reason"], "error_type": fact["error_type"],
+              "question_id": fact["question_id"], "run_state": index["run_state"], "confirmation_failure": fact}
+    if report is not None:
+        result["confirmation_failure_report"] = report
+    return result
+
+
+def _finish_timed_wait(store, index, record, reason, tick, *, allow_retry=False):
+    """Close the current wait without recording a human decision or replaying a step."""
+    question_id = record["question_id"]
+    window = record["confirmation_window"]
+    if index["gate"]["question_id"] != question_id:
+        raise EngineError("GATE_MISMATCH", "this is not the current gate", field="question_id")
+    if record.get("answered_at") or window.get("decision_ns") is not None:
+        raise EngineError("CONFIRM_DECISION_RECORDED", "a recorded human decision keeps its original outcome",
+                          field="question_id")
+    if index["run_state"] in TERMINAL_STATES and not window.get("terminal_reason"):
+        raise EngineError("RUN_STATE_FORBIDS_COMMIT", "no timed wait is active", field="question_id")
+    if index["run_state"] not in TERMINAL_STATES:
+        _require_timed_occurrence(index, record)
+    if not window.get("terminal_reason"):
+        window["terminal_reason"] = reason
+        window["terminal_ns"] = None if tick is None else str(tick)
+        _remember_confirmation_failure(index, record, error_type="confirm_timeout", reason=reason, tick=tick)
+        if allow_retry and reason in {"expired", "no_interface"}:
+            record["confirmation_recovery"] = True
+        _write_json(store.gate_path(question_id), record)
+    reason = window["terminal_reason"]
+    fact = _read_confirmation_failure(index, record)
+    report = _settle_timed_failure(store, index, record, error_type="confirm_timeout", reason=reason,
+                                   allow_recovery=allow_retry and record.get("confirmation_recovery") is True)
+    result = {"status": "CONFIRM_TIMEOUT", "reason": reason, "error_type": "confirm_timeout",
+              "question_id": question_id, "run_state": index["run_state"], "answer_valid": False}
+    if fact is not None:
+        result["confirmation_failure"] = fact
+    if _confirmation_retry_event(index):
+        result["next"] = {"node": index["current"]["name"], "kind": "business"}
+    if report is not None:
+        result["confirmation_failure_report"] = report
+    return result
+
+
+def _owned_confirmation_adapter(store, window):
+    adapter = confirm_clock.active_for(store.cache_dir)
+    return adapter if adapter is not None and adapter.domain == window["domain"] else None
+
+
+def _require_confirmation_adapter(store, window):
+    adapter = _owned_confirmation_adapter(store, window)
+    if adapter is None:
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "this wait requires its original adapter",
+                          field="question_id")
+    return adapter
+
+
+def _timed_tick(store, index, record, *, allow_retry=False, admitted=None):
+    window = record["confirmation_window"]
+    # A landed terminal can be read without authority. Finishing a torn
+    # terminal with an active index is a state transition and still needs it.
+    rejected = (record.get("confirmation_failure") or {}).get("error_type") == "confirm_rejected"
+    landed_terminal = (window["terminal_reason"] or rejected) and index["run_state"] in TERMINAL_STATES
+    adapter = None if landed_terminal else _require_confirmation_adapter(store, window)
+    if rejected:
+        return None, _finish_timed_rejection(store, index, record, allow_recovery=allow_retry)
+    if window["terminal_reason"]:
+        return None, _finish_timed_wait(store, index, record, window["terminal_reason"], None, allow_retry=allow_retry)
+    if window["decision_ns"] is not None or record.get("answered_at"):
+        raise EngineError("CONFIRM_DECISION_RECORDED", "the existing timed decision cannot be recorded twice",
+                          field="question_id")
+    _require_timed_occurrence(index, record)
+    if window["start_ns"] is None:
+        raise EngineError("CONFIRM_NOT_READY", "qualified delivery must start the timed confirmation",
+                          field="question_id")
+    if admitted is not None:
+        scope = (index["trace_id"], record["question_id"], record["node"], record["visit"])
+        try:
+            tick = adapter._consume_ordered_answer(
+                admitted, scope=scope, gate_sha256=_canonical_digest(record), text=admitted.text)
+        except ValueError as exc:
+            raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "the admitted input is unproven") from exc
+        if not int(window["start_ns"]) <= tick < int(window["deadline_ns"]):
+            raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "the admitted input is outside its original window")
+    else:
+        try:
+            tick = adapter.sample()
+        except confirm_clock.ClockReadingError:
+            return None, _finish_timed_wait(store, index, record, "host_ended", None)
+    if tick >= int(window["deadline_ns"]):
+        return None, _finish_timed_wait(store, index, record, "expired", tick, allow_retry=allow_retry)
+    return tick, None
+
+
+def expire_confirmation(cache_dir: str | Path, question_id: str) -> dict:
+    """A host timer callback checks the deadline under the same lock as an answer."""
+    store = RunStore(cache_dir)
+    with store.lock():
+        index = store.read_index()
+        program_guard.assert_run_version(index)
+        rec = _timed_wait_record(store, index, question_id)
+        _, terminal = _timed_tick(store, index, rec, allow_retry=True)
+        return terminal or {"status": "WAITING_USER", "question_id": question_id,
+                            "run_state": index["run_state"], "answer_valid": False}
+
+
+def end_confirmation(cache_dir: str | Path, question_id: str, *, reason: str) -> dict:
+    """End the current confirmation wait without producing an answer."""
+    if reason not in ("cancelled", "no_interface", "host_ended"):
+        raise EngineError("CONFIRM_END_REASON_INVALID", "unsupported confirmation end reason", field="reason")
+    if not isinstance(question_id, str) or not question_id:
+        raise EngineError("GATE_MISMATCH", "expected the current timed gate question id", field="question_id")
+    store = RunStore(cache_dir)
+    with store.lock():
+        index = store.read_index()
+        program_guard.assert_run_version(index)
+        from . import untimed_wait_end
+        result=untimed_wait_end.end(store,index,question_id,reason)
+        if result is not None:
+            return result
+        if reason == "host_ended":
+            raise EngineError("CONFIRM_END_REASON_INVALID", "explicit host_ended requires an ordinary untimed wait",
+                              field="reason")
+        rec = _timed_wait_record(store, index, question_id)
+        window = rec["confirmation_window"]
+        _require_confirmation_adapter(store, window)
+        if window["terminal_reason"]:
+            return _finish_timed_wait(store, index, rec, window["terminal_reason"], None,
+                                      allow_retry=reason == "no_interface")
+        if reason == "no_interface":
+            if window["start_ns"] is not None or rec.get("delivered_at") or index["gate"].get("delivered_at"):
+                raise EngineError("CONFIRM_ALREADY_READY", "no_interface is only available before input readiness",
+                                  field="question_id")
+            return _finish_timed_wait(store, index, rec, reason, None, allow_retry=True)
+        tick, terminal = _timed_tick(store, index, rec)
+        if terminal is not None:
+            return terminal
+        return _finish_timed_wait(store, index, rec, reason, tick)
+
+
+def mark_confirmation_ready(cache_dir: str | Path, question_id: str) -> dict:
+    """Explicit host indication that the timed prompt can actually receive answers."""
+    return _mark_delivered(cache_dir, question_id, qualified_confirmation=True)
+
+
 def mark_delivered(cache_dir: str | Path, question_id: str) -> dict:
+    return _mark_delivered(cache_dir, question_id)
+
+
+def _mark_owned_timed_ready(cache_dir, question_id, *, host_input):
+    return _mark_delivered(cache_dir, question_id, qualified_confirmation=True, host_input=host_input)
+
+
+def _mark_guarded_browser_ready(cache_dir, question_id, *, witness):
+    if type(witness) is not dict:
+        raise EngineError("CONFIRM_HOST_INPUT_REQUIRED", "the original guarded witness is required", field="gate")
+    return _mark_delivered(cache_dir, question_id, guarded_browser_input=witness)
+
+
+def _mark_delivered(cache_dir: str | Path, question_id: str, *, qualified_confirmation=False, host_input=None,
+                    guarded_browser_input=None) -> dict:
     store = RunStore(cache_dir)
     with store.lock():
         index = store.read_index()
@@ -10324,33 +13012,131 @@ def mark_delivered(cache_dir: str | Path, question_id: str) -> dict:
         if index["gate"]["question_id"] != question_id:
             raise EngineError("GATE_MISMATCH", f"active gate is {index['gate']['question_id']!r}")
         rec_path = store.gate_path(question_id)
+        if not store.exists_path(rec_path):
+            _check_confirmation_guard_record(store, index, None)
         rec = store.read_json(rec_path)
+        if _check_confirmation_guard_record(store, index, rec) and index["run_state"] != "WAITING_USER":
+            raise EngineError("RUN_STATE_FORBIDS_COMMIT", "the guarded gate is no longer awaiting delivery",
+                              field="question_id")
+        guarded_binding = None
+        if guarded_browser_input is not None:
+            guarded_binding, rec, guard = _verified_guarded_browser_input(
+                store, index, question_id, guarded_browser_input)
+        elif (rec.get("guarded_browser_binding") is not None
+              or confirmation_guard.browser_readiness(store, index, question_id) is not None):
+            raise EngineError("CONFIRM_HOST_INPUT_REQUIRED", "supply the original guarded Host witness", field="gate")
+        window = rec.get("confirmation_window")
+        untimed = rec.get("untimed_confirmation")
+        if host_input is not None:
+            host_input = _verify_timed_host_input(store, index, rec, host_input, starting=True)
+        elif qualified_confirmation and rec.get("host_input_binding") is not None:
+            raise EngineError("CONFIRM_HOST_INPUT_REQUIRED", "supply this menu's original Host witness", field="gate")
+        if window is not None:
+            if not qualified_confirmation:
+                raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR",
+                                  "ordinary delivery is not a timed confirmation readiness signal", field="question_id")
+            if window["terminal_reason"]:
+                _, terminal = _timed_tick(store, index, rec, allow_retry=True)
+                return terminal
+            if rec.get("answered_at") or window["decision_ns"] is not None or index["run_state"] != "WAITING_USER":
+                raise EngineError("RUN_STATE_FORBIDS_COMMIT", "timed confirmation is no longer waiting",
+                                  field="question_id")
+            _require_timed_occurrence(index, rec)
+            adapter = _require_confirmation_adapter(store, window)
+            if rec.get("delivered_at") and window["start_ns"] is None:
+                raise EngineError("CONFIRM_NOT_READY", "timed readiness disagrees with the recorded delivery",
+                                  field="question_id")
+            if window["start_ns"] is not None:
+                _, terminal = _timed_tick(store, index, rec, allow_retry=True)
+                if terminal:
+                    return terminal
+        elif qualified_confirmation:
+            if not rec.get("untimed_selection"):
+                from . import untimed_wait_end
+                ready = untimed_wait_end.mark_ready(store, index, rec)
+                if ready is not None:
+                    return ready
+            if untimed is None:
+                raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "this gate has no native confirmation input", field="gate")
+            _require_timed_occurrence(index, rec)
+            if untimed["terminal_reason"] or rec.get("answered_at"):
+                raise EngineError("RUN_STATE_FORBIDS_COMMIT", "the native confirmation is no longer waiting", field="question_id")
         indexed, recorded = index['gate']['delivered_at'], rec.get('delivered_at')
         if indexed and recorded and indexed != recorded:
             raise EngineError('DELIVERY_EVIDENCE_CONFLICT', 'index and gate record disagree')
         delivered = recorded or indexed
-        if delivered and indexed == recorded:
-            return {"status": "DELIVERED", "question_id": question_id, "delivered_at": delivered}
+        timing = {key: window[key] for key in ("start_ns", "deadline_ns")} if window is not None else {}
+        mark_untimed = qualified_confirmation and untimed is not None and untimed["ready_at"] is None
+        if untimed is not None and untimed["ready_at"] and qualified_confirmation:
+            timing["ready_at"] = untimed["ready_at"]
+        if delivered and indexed == recorded and not mark_untimed:
+            return {"status": "DELIVERED", "question_id": question_id, "delivered_at": delivered, **timing}
         if index['run_state'] != 'WAITING_USER' or index['gate']['state'] != 'WAITING_USER' \
                 or rec.get('answered_at') or index['gate'].get('answered_at'):
             raise EngineError('RUN_STATE_FORBIDS_COMMIT', 'delivery may only be recorded while waiting for this answer')
-        # Recover a record-first partial write without inventing a later delivery time.
+        # Recover a record-first partial write without inventing a later delivery time or start.
         delivered = delivered or now_iso()
-        if recorded != delivered:
+        starting = window is not None and window["start_ns"] is None
+        if starting:
+            try:
+                start = adapter.sample()
+            except confirm_clock.ClockReadingError:
+                return _finish_timed_wait(store, index, rec, "host_ended", None)
+            timing = {"start_ns": str(start), "deadline_ns": str(start + int(window["duration_ns"]))}
+            window.update(timing)
+            if host_input is not None:
+                rec["host_input_binding"] = dict(host_input)
+        if mark_untimed:
+            untimed["ready_at"] = now_iso()
+            timing["ready_at"] = untimed["ready_at"]
+        if guarded_binding is not None:
+            _check_confirmation_guard(guard.remember_browser_ready, question_id, _canonical_digest(guarded_binding))
+            rec["guarded_browser_binding"] = guarded_binding
+        if recorded != delivered or starting or mark_untimed:
             rec['delivered_at'] = delivered
             _write_json(rec_path, rec)
         if indexed != delivered:
             index['gate']['delivered_at'] = delivered
             _write_index(store, index)
-        return {"status": "DELIVERED", "question_id": question_id, "delivered_at": delivered}
+        return {"status": "DELIVERED", "question_id": question_id, "delivered_at": delivered, **timing}
 
 
-def _match_option(options: list[dict], text: str, *, engine_aliases: bool = False) -> dict | None:
+def _eligible_ordered_answer(record, text):
+    # The opt-in prototype admits only fixed local timed menu choices and
+    # explicit refusals. Ordinary termination commands use the stop path.
+    window = record.get("confirmation_window") or {}
+    native_labels = window.get("native_labels")
+    if type(text) is not str or len(text) > 8192 or type(native_labels) is not dict:
+        return False
+    text = text.strip()
+    low = text.lower()
+    if not text or low in TERMINATE_WORDS:
+        return False
+    if low in CANCEL_WORDS:
+        return True
+    options = record["options"]
+    if not text.isdecimal() and sum(low in (row["label"].strip().lower(), row["intent"].lower())
+                                    for row in options) > 1:
+        return False
+    try:
+        option = _match_option(options, text)
+    except ValueError:
+        return False
+    return bool(option and (
+        option["kind"] == "cancel"
+        or option["kind"] == "execute" and native_labels.get(option["intent"]) == option["label"]
+    ))
+
+
+def _match_option(options: list[dict], text: str, *, engine_aliases: bool = False, unique_text: bool = False) -> dict | None:
     t = text.strip()
     low = t.lower()
     if re.fullmatch(r"\d+", t):
         i = int(t)
         return options[i - 1] if 1 <= i <= len(options) else None
+    if unique_text:
+        matches = [row for row in options if low in (row["label"].strip().lower(), row["intent"].lower())]
+        return matches[0] if len(matches) == 1 else None
     for opt in options:
         if low == opt["label"].strip().lower() or low == opt["intent"].lower():
             return opt
@@ -10439,7 +13225,9 @@ def close_dispatch_tickets(store, index, reason):
             _record_ticket_state(store, d, 'ABANDONED', preserve_equal=True)
 
 
-def _answer_locked(store, index, program, question_id, answer_text, by, *, _choice=None, _recorded=None, _delivery=None) -> dict:
+def _answer_locked(store, index, program, question_id, answer_text, by, *,
+                   _choice=None, _recorded=None, _delivery=None, _admitted=None, _native_input=False,
+                   _guarded_browser_input=None) -> dict:
     if index["run_state"] != "WAITING_USER":
         raise EngineError("RUN_STATE_FORBIDS_COMMIT", f"run is {index['run_state']}, no gate is waiting", field="$")
     if index["gate"]["question_id"] != question_id:
@@ -10449,6 +13237,50 @@ def _answer_locked(store, index, program, question_id, answer_text, by, *, _choi
         raise EngineError("TICKET_NOT_READY", f"ticket state {ticket['state'] if ticket else 'missing'}", field="question_id")
     rec_path = store.gate_path(question_id)
     rec = store.read_json(rec_path)
+    if rec.get("untimed_wait_end") is True:
+        raise EngineError("CONFIRM_DECISION_RECORDED","This original native wait already ended.",field="question_id")
+    original_input = rec.get("native_input") is not None
+    if not original_input and index["gate"].get("kind") in {"input", "select"}:
+        from . import native_input
+        original_input = native_input.has_authored_receipt(store, question_id)
+    if _native_input != original_input:
+        raise EngineError("INPUT_EXPLICIT_SUBMISSION_REQUIRED", "Use the original local host's final submission.",
+                          field="question_id")
+    if (rec.get("guarded_browser_binding") != _guarded_browser_input
+            or (_guarded_browser_input is None
+                and confirmation_guard.browser_readiness(store, index, question_id) is not None)):
+        raise EngineError("CONFIRM_HOST_INPUT_REQUIRED", "use the original guarded Host callback", field="gate")
+    if _check_confirmation_guard_record(store, index, rec, program=program):
+        if by != "host" or any(value is not None for value in (_choice, _recorded, _delivery)):
+            raise EngineError("CONFIRM_HOST_PROOF_REQUIRED", "the guarded answer must come directly from the bound host",
+                              field="question_id")
+        if not rec.get("delivered_at") or rec["delivered_at"] != index["gate"].get("delivered_at"):
+            raise EngineError("CONFIRM_NOT_READY", "the host has not confirmed matching menu delivery",
+                              field="question_id")
+    untimed = rec.get("untimed_confirmation")
+    original_selection = rec.get("untimed_selection")
+    if (original_selection and original_selection["native_labels"]
+            and (by != "host" or any(value is not None for value in (_choice, _recorded, _delivery)))):
+        raise EngineError("CONFIRM_HOST_PROOF_REQUIRED", "Use the original native host input for this choice.",
+                          field="question_id")
+    if untimed is not None:
+        _require_timed_occurrence(index, rec)
+        if untimed["terminal_reason"]:
+            raise EngineError("RUN_STATE_FORBIDS_COMMIT", "the native confirmation already ended", field="question_id")
+        if not untimed["ready_at"] or not rec.get("delivered_at") or rec["delivered_at"] != index["gate"].get("delivered_at"):
+            raise EngineError("CONFIRM_NOT_READY", "the host has not confirmed input readiness", field="question_id")
+    window = rec.get("confirmation_window")
+    if _admitted is not None and (window is None or _admitted.text != answer_text
+                                  or by != "host" or not _eligible_ordered_answer(rec, answer_text)):
+        raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "the original admitted choice is unproven")
+    timed_tick = None
+    if window is not None:
+        if _choice is not None or _recorded is not None or _delivery is not None:
+            raise EngineError("CONFIRM_CLOCK_CAPABILITY_ERROR", "timed confirmation requires its original adapter",
+                              field="question_id")
+        timed_tick, terminal = _timed_tick(store, index, rec, allow_retry=True, admitted=_admitted)
+        if terminal:
+            return terminal
     now = _delivery['answered_at'] if _delivery else now_iso()
     restoring_conditional = rec.get('resolution_kind') == 'free_text' and conditional_reply.pending(rec) and rec.get('answered_at')
     if _recorded is not None:
@@ -10470,10 +13302,27 @@ def _answer_locked(store, index, program, question_id, answer_text, by, *, _choi
             delivered = _delivery['delivered_at']
             rec['delivered_via_question_id'] = _delivery['question_id']
         wait = _ms_between(delivered, now) if delivered else None
+        if window is not None:
+            window["decision_ns"] = str(timed_tick)
+        selection = window if window is not None else original_selection
+        native_labels = selection.get("native_labels") if selection is not None else None
+        if resolution == "chosen" and native_labels is not None:
+            selected = native_labels.get(chosen["intent"])
+            if type(selected) is not str or selected != chosen["label"] or chosen["kind"] != "execute":
+                raise EngineError("HUMAN_REPLY_BINDING_INVALID", "The selected option is not in the native call")
+            if selection["store"] is not None:
+                selection["selection_binding"] = {"name": selection["store"], "value": selected,
+                                                  "step": selection["step"]}
         rec.update({"answered_at": now, "answer_text": text, "answer_text_original": answer_text or '', "resolution_kind": resolution,
                     "chosen_intent": chosen["intent"] if chosen else None, "chosen_label": chosen["label"] if chosen else None,
                     "delivered_at": delivered, "answered_by": by, "human_wait_ms": wait,
                     "human_wait_basis": "DELIVERED_TO_ANSWERED" if delivered else "UNKNOWN_DELIVERY"})
+        if window is not None and resolution == "cancel":
+            _remember_confirmation_failure(index, rec, error_type="confirm_rejected", reason="rejected", tick=timed_tick)
+            rec["confirmation_recovery"] = True
+        if _native_input:
+            from . import native_input
+            rec["native_input_result"] = native_input.evidence(rec, answer_text)
         _write_json(rec_path, rec)
         history.update({"answered_at": now, "resolution_kind": resolution})
         index["gate"]["answered_at"] = now
@@ -10488,13 +13337,33 @@ def _answer_locked(store, index, program, question_id, answer_text, by, *, _choi
                                       "human_wait_ms": wait, "answered_by": by}
         if resolution == 'free_text':
             event['answer_sha256'] = conditional_reply.digest(answer_text)
+        if _native_input:
+            event["native_input_sha256"] = native_input.result_digest(rec, answer_text, rec["native_input_result"])
         if not (restoring_conditional or _recorded is not None) or not any(e.get('kind') == 'gate_answer' and e.get('question_id') == question_id
                 and e.get('answered_at') == now and e.get('resolution_kind') == resolution for e in store.read_json(store.evidence_path)):
             _ledger_append(store, index, event)
         if rec.get("source") == hsaw_gate.GATE_SOURCE:   # alpha.87: the human's answer joins the run register
             hsaw_gate.append_events(index, [hsaw_gate.gate_answered_event(rec, question_id, resolution, chosen, text, now)])
 
-    option = _match_option(rec["options"], text) if _choice is None else _choice
+    if _native_input:
+        persist("free_text", None)
+        ticket["state"] = "CONSUMED"
+        index["nodes"][key]["status"] = "ACTIVE"
+        index["gate"]["state"] = "CLEAR"
+        index["run_state"] = "RUNNING"
+        _write_index(store, index)
+        return {"status": "ANSWERED", "question_id": question_id, "run_state": "RUNNING",
+                "next": {"node": node, "kind": "business"}}
+
+    native_menu = window if window is not None else original_selection
+    unique_text = native_menu is not None and native_menu.get("number_repeated_labels") is True
+    option = _match_option(rec["options"], text, unique_text=unique_text) if _choice is None else _choice
+    if original_selection is not None or (window is not None and window.get("native_labels") is not None):
+        if low in TERMINATE_WORDS or (low in CANCEL_WORDS and option and option["kind"] != "cancel"):
+            option = None
+    if (untimed is not None and not (original_selection or {}).get("native_labels")
+            and option is not None and option["kind"] != "cancel"):
+        raise EngineError("HUMAN_REPLY_BINDING_INVALID", "An empty native choice list contains no approval", field="question_id")
     if _choice is not None and sum(o == _choice for o in rec['options']) != 1:
         raise EngineError('HUMAN_REPLY_BINDING_INVALID', 'The joint choice must bind one original business option.')
     conditional = bool(rec.get('conditional_reply') and entry and entry['kind'] in ('business', 'sub'))
@@ -10515,6 +13384,9 @@ def _answer_locked(store, index, program, question_id, answer_text, by, *, _choi
         return {"status": "TERMINATED", "question_id": question_id, "run_state": index["run_state"], "error_report": _error_report(store, index),
                 "error_report_ref": _ref(store, "ended.txt"), "terminal_delivery_refs": [_ref(store, "ended.txt")]}
     if is_cancel:
+        if window is not None:
+            persist("cancel", option)
+            return _finish_timed_rejection(store, index, rec, allow_recovery=True)
         close_dispatch_tickets(store, index, f'human_cancel:{question_id}')
         persist("cancel", option)
         ticket["state"] = "RETIRED"

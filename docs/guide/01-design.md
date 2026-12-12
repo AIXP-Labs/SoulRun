@@ -67,7 +67,8 @@ The public executor contains no provider- or business-program-specific identity 
 truthful human-turn and capability assertions; these parameters are not an authentication mechanism.
 
 No-runtime-dependency means standard-library-only on a compatible interpreter, not compatibility with every
-Python ever shipped. Dated test and artifact scope is recorded in [Verification Scope](../verification-1.0.0.md);
+Python ever shipped. See [current local scope](../../README.md#soulrun-102-local-qualification) and
+[historical verification](../verification-1.0.0.md);
 configured CI and a matching version number do not qualify a different source or artifact.
 
 The engine carries Human Sovereignty and Wellbeing inside a run: user gates and HSAW doubt gates stop the run
@@ -81,8 +82,9 @@ run a message belongs to - so it has to follow the same axiom on its own, and it
   human turn, an unfinished run of the conversation that another engine build began, or that has no record of the
   build that began it (`ENGINE_BUILD_MISMATCH`), are all questions for the human (`ctx.doubt`), with what was
   looked for, what exists and a non-binding suggestion.
-  Such a run of another build is never continued; when it is of the same engine version, a reply of one cancel
-  word from the human ends it, and nothing else changes it.
+  The current build neither continues nor ends such a run, even at the same engine version. The human
+  question has `endable=False`; a non-human turn receives `ENGINE_BUILD_MISMATCH`. Keep the old run with
+  its original environment and start a separate conversation for new work.
 - **It never fills a gap with its own judgement.** No words means an empty message, never a made-up request;
   a designated program is never replaced by a close match; a value that is set but unusable is an error, not
   a quiet default.
@@ -92,9 +94,8 @@ run a message belongs to - so it has to follow the same axiom on its own, and it
   for the human's answer (`WAITING_USER`), a call with `human_turn=False` (a schedule, another agent's message) is
   refused (`HUMAN_REPLY_REQUIRED`), and so it is, with the restart switch off, at a run whose engine stop was cut off
   before its index write and at a run marked running that cannot be read then (the run lock a killed process left).
-- **The human's words stay where the human put them.** No network; run data only in `soulrun_cache_dir`,
-  which ignores itself in version control; a folder that already holds other files is refused rather than
-  mixed with run data.
+- **The host controls disclosure.** SoulRun does not send the user's words to a provider. Keep run data in
+  `soulrun_cache_dir`, verify that it is ignored, and do not rely on ignore rules for private storage.
 
 ## How the separation works without touching the engine
 
@@ -109,17 +110,24 @@ engine tool a reply names through SoulRun, whatever its path.
 
 ## Where the run data lives by default
 
+If `SOULRUN_MANAGED_CACHE_PARENT` is set, the verified engine digest selects a child of that existing
+absolute directory outside all cache trees. Explicit cache roots must match. An invalid setting fails
+instead of falling back. Separate the parent directories of mutually untrusted users. This option does not
+move old runs or change the access controls on existing directories.
+
+Without that setting, the normal layout is:
+
 `soulrun_cache_dir`: by default `<agent_dir>/.soulrun_cache` - the agent folder is
 the folder that holds the programs, the current folder unless one is named. A named `soulrun_cache_dir` is that
 folder itself, the way pip, pytest and ruff take their cache-dir. The
 default is hidden and does not share its name with the engine's folder inside the package (`soulrun_aiap`).
-Why beside the programs, in order: two agents' runs never mix and an agent's runs move with it; a host such as
+With separate agent folders, the default keeps each agent's runs beside its programs; a host such as
 SoulBot already decides "these runs are mine" by their being under its agents folder; the engine derives the
 agent folder from the run folder's parent, so the default needs no help from SoulRun; and a library should not
-write into the user's home folder unasked. The cost - run data inside a project that may be under version
-control - is met by the folder ignoring itself: SoulRun writes a `.gitignore` of `*` when it creates it, or takes
-it for the first time without one (a first call cut off after making the folder, or an empty folder made by hand);
-after that the owner's choice stands. On Linux and macOS a folder SoulRun creates is readable by its owner only.
+write into the user's home folder unasked. When creating or first using a folder without an ignore file,
+SoulRun attempts to write a `.gitignore` of `*`. It respects an existing file. Verify the result: ignore rules
+do not untrack files, restrict access or protect a backup. On Linux and macOS SoulRun requests mode `0700`
+for a new run root. Existing permissions remain the operator's responsibility.
 A named folder must be SoulRun's alone: one that holds an engine program is refused (another engine's runs live
 there), and so is an existing one that holds other files - a project folder named by mistake would get the
 user's words among its files, with no `.gitignore` to keep them out of a commit. "Cache" is the
@@ -274,18 +282,19 @@ Python call, `--json`) are left as they are. How much reaches the screen is then
 Claude Code sessions on an earlier build, every gate, final answer and evidence did; the first few steps' blocks did
 not.
 
-The file holding the user's words goes into its run's folder once the turn has one (`_soulrun/`, a folder the engine
-never reads): the words are already in the run, and a copy left in a project could be published accidentally.
-Ignore rules reduce that risk but do not remove tracked content, restrict access or securely erase copies.
+Once a turn has a run, the CLI attempts to move the input file into its `_soulrun/` folder. An unsuccessful
+move can leave the file at its original path; check it. `--keep-message-file` or the absence of a run leaves
+the file in place. Ignore rules do not remove tracked content, restrict access or securely erase copies.
 
 The second-stage form hands the main program back with the user's words already in place. It changes what the
 model reads, so it must be accepted with real runs first; it exists behind `inline_program`, off by default.
 
 ## What a host must call
 
-Every host needs, besides `soulrun(...)`, two doors from `soulrun.host` on every turn: `expand_refs`, because the
-engine has the model write each public block as a reference line and leaves showing the text to the host, and
-`after_turn`, which records the turn and marks a question's menu delivered when the reply carries it - the engine
+Show guides and `ctx.doubt` locally. For a model reply, use `expand_refs` to replace reference lines with
+public text. Check that the intended menu expanded, then display it. Call `after_turn` only after successful
+display: it can recognize a menu by reference as well as by its text and mark it delivered.
+Passing `response_persisted=False` says the host did not store a transcript; it does not suppress delivery. The engine
 takes no answer to a question asked outside the model before that, nor to a gate inside a run before its menu was
 written for the main conversation (an engine stop's only when the main conversation is served it) or its delivery
 was recorded. A full host - one with its own conversations,

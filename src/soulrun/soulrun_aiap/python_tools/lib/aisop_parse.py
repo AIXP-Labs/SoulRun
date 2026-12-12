@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 from . import delivery_obligations
@@ -42,6 +43,9 @@ VALID_SYS_CALLS = frozenset({
     "sys.event.emit", "sys.event.wait",
     "sys.security.audit", "sys.security.redact",
 })
+E3_SYS_CALL = "sys.io.create_exclusive"
+E3_PROTOCOL = "AISOP V1.1.0"
+E3_PREFIX_RE = re.compile(r"^sys\.io\.create_exclusive(?![A-Za-z0-9_.])")
 FORCED_BLOCKING_CALLS = frozenset({"sys.io.confirm", "sys.io.input", "sys.io.select"})
 NON_RETRYABLE_CALLS = frozenset({"sys.io.confirm", "sys.io.input", "sys.io.select", "sys.assert"})
 SYS_ERROR_TYPES = frozenset({
@@ -54,7 +58,14 @@ SYS_CALL_RE = re.compile(
     r"^(sys(?:\.[a-z_]+){1,3})\((.*)\)\s*(?:->\s*([A-Za-z_][A-Za-z0-9_]*))?\s*$", re.S
 )
 HUMAN_IO_PREFIX_RE = re.compile(r"^sys\.io\.(confirm|input|select)(?![A-Za-z0-9_.])")
+_SYS_NAME_RE = re.compile(r"^sys(?:\.[a-z_]+)+(?![\w.])")
+_SYS_BAD_WS = "\u001c\u001d\u001e\u001f\u0085\ufeff"
+_SYS_JOIN_CONTROL_TABLE = str.maketrans("", "", "\u200c\u200d")
 SUB_TASK_RE = re.compile(r"^RUN\s+aisop\.([A-Za-z_][A-Za-z0-9_]*)\s*$")
+# AISOP §4.4 bound RUN uses the fixed outer W set from §4.2.2.
+_BOUND_RUN_WS = ("\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004"
+                 "\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
+_BOUND_RUN_RE = re.compile(r"RUN aisop\.([A-Za-z_][A-Za-z0-9_]*)[ \t]+->[ \t]*([A-Za-z_][A-Za-z0-9_]*)\Z")
 EMBEDDED_SYS_RE = re.compile(
     r"\bsys\.(?:io|run|assert|llm|code|state|event|security)\b(?:\.[a-z_]+)*\s*\("
 )
@@ -131,8 +142,12 @@ def validate_document(doc: dict) -> list[str]:
         problems.append("AXIOM_0_INVALID")
     if "flow_format" in system and system.get("flow_format") not in FLOW_FORMATS:
         problems.append("FLOW_FORMAT_INVALID")
-    if "loading_mode" in system and system.get("loading_mode") not in LOADING_MODES:
-        problems.append("LOADING_MODE_INVALID")
+    if "loading_mode" in system:
+        loading_mode = system["loading_mode"]
+        if system.get("protocol") == "AISOP V1.0.0" and not isinstance(loading_mode, str):
+            problems.append("LOADING_MODE_TYPE_INVALID")
+        elif loading_mode not in LOADING_MODES:
+            problems.append("LOADING_MODE_INVALID")
     for field in ("instruction", "aisop", "functions"):
         if field not in user:
             problems.append(f"USER_MISSING_{field.upper()}")
@@ -342,8 +357,9 @@ def parse_jsonflow(flow: dict) -> dict:
         if "error" in copy:
             _touch(parsed, copy["error"])
             parsed["edges"].append({"src": name, "kind": "error", "label": None, "dst": copy["error"]})
-    for name in parsed["nodes"]:
-        parsed["node_types"][name] = infer_node_type(parsed["nodes"][name])
+    for name, node in parsed["nodes"].items():
+        # A failure route alone still allows this node to execute.
+        parsed["node_types"][name] = "process" if node.keys() == {"error"} else infer_node_type(node)
     return parsed
 
 
@@ -464,6 +480,14 @@ def split_function(func: dict) -> dict:
     }
 
 
+def parse_bound_run(text) -> dict | None:
+    """Recognize an authored step with a result receiver, without enabling execution."""
+    if not isinstance(text, str):
+        return None
+    match = _BOUND_RUN_RE.fullmatch(text.strip(_BOUND_RUN_WS))
+    return {"target": match[1], "store": match[2]} if match else None
+
+
 def classify_step(text) -> str:
     """AISOP §5.3 three modes plus the AIAP [ASSERT] prefix (exempt from one-step-one-mode)."""
     if not isinstance(text, str):
@@ -478,7 +502,13 @@ def classify_step(text) -> str:
     return "natural_language"
 
 
-def _human_io_parts(text: str, prefix) -> tuple[str, str | None]:
+def _receiver_spacer_end(text: str, start: int) -> int:
+    while start < len(text) and (text[start].isspace() or unicodedata.category(text[start]) == "Cf"):
+        start += 1
+    return start
+
+
+def _human_io_parts(text: str, prefix, *, strict_receiver_gaps: bool = False) -> tuple[str, str | None]:
     """Find the executable call boundary without consuming trailing prose or evaluating args."""
     start = prefix.end()
     while start < len(text) and text[start].isspace():
@@ -505,7 +535,15 @@ def _human_io_parts(text: str, prefix) -> tuple[str, str | None]:
             if not stack or stack.pop() != pairs[char]:
                 raise AisopFormatError(invalid)
             if not stack:
-                tail, store = text[pos + 1:].lstrip(), None
+                suffix = text[pos + 1:]
+                if strict_receiver_gaps:
+                    arrow = _receiver_spacer_end(suffix, 0)
+                    if suffix.startswith("->", arrow):
+                        right = arrow + 2
+                        receiver = _receiver_spacer_end(suffix, right)
+                        if suffix[:arrow].strip(" \t") or suffix[right:receiver].strip(" \t"):
+                            raise AisopFormatError("confirmation_receiver_gap_syntax")
+                tail, store = suffix.lstrip(), None
                 if tail.startswith('->'):
                     match = re.match(r'->\s*([A-Za-z_][A-Za-z0-9_]*)(?=$|[\s.,;:!?(\uff0c。；：、！？（])', tail)
                     if not match:
@@ -517,11 +555,127 @@ def _human_io_parts(text: str, prefix) -> tuple[str, str | None]:
     raise AisopFormatError(invalid)
 
 
-def parse_sys_call(text) -> dict | None:
+def _sys_call_string(source: str, quote: str) -> None:
+    """Validate one argument string without changing the caller's source."""
+    if quote == "'":
+        source = re.sub(r'\\[\s\S]|"', lambda m: (
+            "'" if m[0] == "\\'" else '\\"' if m[0] == '"' else m[0]), source)
+    json.loads('"' + source + '"').encode("utf-8")
+
+
+def _whole_sys_call_parts(text: str, name: str) -> tuple[str, str | None]:
+    """Validate the boundary of a registered call without evaluating arguments."""
+    code = "HUMAN_IO_CALL_INVALID" if name in FORCED_BLOCKING_CALLS else "AISOP_E_SUBGRAPH_CALL_SYNTAX"
+    invalid = f"{code}: expected one balanced {name} call with optional -> receiver"
+    start = len(name)
+    if not text.startswith(name + "("):
+        raise AisopFormatError(invalid)
+    closings = {"(": ")", "[": "]", "{": "}"}
+    stack, quote, escaped, string_start = [")"], None, False, 0
+    for pos in range(start + 1, len(text)):
+        char = text[pos]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                try:
+                    _sys_call_string(text[string_start:pos], quote)
+                except ValueError as exc:
+                    raise AisopFormatError(invalid) from exc
+                quote = None
+        elif char in "'\"":
+            quote, string_start = char, pos + 1
+        elif char in closings:
+            stack.append(closings[char])
+        elif char in ")]}":
+            if char != stack.pop():
+                raise AisopFormatError(invalid)
+            if not stack:
+                args = text[start + 1:pos].strip(_BOUND_RUN_WS)
+                suffix = text[pos + 1:]
+                if not suffix:
+                    return args, None
+                arrow = suffix.lstrip(" \t")
+                if not arrow.startswith("->"):
+                    raise AisopFormatError(invalid)
+                tail = arrow[2:]
+                receiver = tail.lstrip(" \t")
+                if not receiver or receiver[0] in _SYS_BAD_WS or any(c in _BOUND_RUN_WS for c in receiver):
+                    raise AisopFormatError(invalid)
+                return args, receiver
+    raise AisopFormatError(invalid)
+
+
+def _e3_arguments(text: str) -> bool:
+    """Check the boundary of two arguments without evaluating either value."""
+    closings = {"(": ")", "[": "]", "{": "}"}
+    stack = []
+    quote = None
+    escaped = False
+    separator = None
+    for position, char in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char in closings:
+            stack.append(closings[char])
+        elif char in ")]}":
+            if not stack or char != stack.pop():
+                return False
+        elif char == "," and not stack:
+            if separator is not None:
+                return False
+            separator = position
+    return (not stack and quote is None and separator is not None
+            and bool(text[:separator].strip()) and bool(text[separator + 1:].strip()))
+
+
+def _aisop_v1_registered_candidate(text):
+    source = text.strip(_BOUND_RUN_WS + _SYS_BAD_WS)
+    head, opening, _ = source.partition("(")
+    if opening and head.startswith("sys."):
+        original_name = head.rstrip(_BOUND_RUN_WS + _SYS_BAD_WS)
+        recognizable_name = original_name.translate(_SYS_JOIN_CONTROL_TABLE).rstrip(_BOUND_RUN_WS + _SYS_BAD_WS)
+        if recognizable_name != original_name and recognizable_name in VALID_SYS_CALLS:
+            code = "HUMAN_IO_CALL_INVALID" if recognizable_name in FORCED_BLOCKING_CALLS else "AISOP_E_SUBGRAPH_CALL_SYNTAX"
+            raise AisopFormatError(f"{code}: join controls are invalid in a registered call name or its opening gap")
+    match = _SYS_NAME_RE.match(source)
+    if (match and match[0] in VALID_SYS_CALLS
+            and not (match.end() < len(source) and unicodedata.category(source[match.end()]).startswith("M"))):
+        return source, match[0]
+    return None
+
+
+def parse_sys_call(text, protocol=None) -> dict | None:
     """AISOP §6.10; leading human IO stays blocking with annotations, or fails closed."""
     if not isinstance(text, str):
         return None
+    if protocol == "AISOP V1.0.0":
+        whole = text.strip(_BOUND_RUN_WS)
+        candidate = _aisop_v1_registered_candidate(whole)
+        if candidate:
+            source, name = candidate
+            if source != whole:
+                code = "HUMAN_IO_CALL_INVALID" if name in FORCED_BLOCKING_CALLS else "AISOP_E_SUBGRAPH_CALL_SYNTAX"
+                raise AisopFormatError(f"{code}: invalid padding around {name}")
+            args, receiver = _whole_sys_call_parts(whole, name)
+            return {"name": name, "args": args, "store": receiver, "valid": True,
+                    "forced_blocking": name in FORCED_BLOCKING_CALLS, "retryable": name not in NON_RETRYABLE_CALLS}
     text = text.strip()
+    if E3_PREFIX_RE.match(text):
+        match = SYS_CALL_RE.fullmatch(text)
+        args, store = (match.group(2).strip(), match.group(3)) if match else ("", None)
+        return {"name": E3_SYS_CALL, "args": args, "store": store,
+                "valid": protocol == E3_PROTOCOL and _e3_arguments(args),
+                "forced_blocking": True, "retryable": False}
     prefix = HUMAN_IO_PREFIX_RE.match(text)
     if prefix:
         name = 'sys.io.' + prefix.group(1)
@@ -621,6 +775,16 @@ def parse_assert(text: str) -> dict | None:
     }
 
 
+def validate_confirmation_receiver_gaps(step_text: str) -> None:
+    """Check AISOP §6.10 receiver gaps in an admitted native timed confirmation step."""
+    clause = parse_assert(step_text)
+    work = clause["work"] if clause is not None else step_text.strip()
+    prefix = HUMAN_IO_PREFIX_RE.match(work)
+    if prefix is None or prefix.group(1) != "confirm":
+        raise AisopFormatError("HUMAN_IO_CALL_INVALID: expected the original sys.io.confirm call")
+    _human_io_parts(work, prefix, strict_receiver_gaps=True)
+
+
 DELEGATE_STEP_RE = re.compile(
     r"(?:^|[.;|—]\s+|\bElse:\s*)(?:Delegate\s+to|委托)\s+([A-Za-z0-9_][\w.-]*\.aisop\.json)(?:\s*::\s*([A-Za-z_]\w*))?", re.I)
 
@@ -643,12 +807,17 @@ def module_target_of_step(text) -> str | None:
     return f"{m.group(1)}::{m.group(2)}" if m.group(2) else m.group(1)
 
 
-def describe_step(key: str, text) -> dict:
+def describe_step(key: str, text, protocol=None) -> dict:
     """Full classification of one step (mode, sys call, sub task, assert, mixed-mode, advisory confirm, prose delegation)."""
     mode = classify_step(text)
     info = {"key": key, "mode": mode, "text": text, "work_mode": None, "sys": None,
             "sub_task": None, "assert": None, "mixed": False, "advisory_confirm": [],
             "high_risk_run": False, "delegate_file": module_target_of_step(text)}
+    authored_bound_call = parse_bound_run(text)
+    if authored_bound_call:
+        # The explicit occurrence cursor consumes this in the composed candidate.
+        # sub_task remains the legacy eager delegation field.
+        info["bound_sub_task"] = authored_bound_call
     if mode == "non_string":
         return info
     s = text.strip()
@@ -661,8 +830,10 @@ def describe_step(key: str, text) -> dict:
         target, target_mode = work, info["work_mode"]
     else:
         target, target_mode = s, mode
+    original = text.partition("|")[2] if mode == "assert_prefixed" else text
+    aisop_v1 = protocol == "AISOP V1.0.0"
     if target_mode == "sys_call":
-        info["sys"] = parse_sys_call(target)
+        info["sys"] = parse_sys_call(original if aisop_v1 else target, protocol)
         if info["sys"] and info["sys"]["name"].startswith("sys.run"):
             info["high_risk_run"] = bool(HIGH_RISK_RUN_RE.search(info["sys"]["args"]))
     elif target_mode == "sub_task":
@@ -671,6 +842,8 @@ def describe_step(key: str, text) -> dict:
         if not m:
             info["mixed"] = True
     elif target_mode == "natural_language":
+        if aisop_v1 and _aisop_v1_registered_candidate(original):
+            parse_sys_call(original, protocol)
         if EMBEDDED_SYS_RE.search(target):
             info["mixed"] = True
     if target_mode != "sys_call" or (info["sys"] and info["sys"]["name"] != "sys.io.confirm"):
@@ -678,13 +851,13 @@ def describe_step(key: str, text) -> dict:
     return info
 
 
-def describe_function(name: str, func: dict) -> dict:
+def describe_function(name: str, func: dict, protocol=None) -> dict:
     """split_function + describe_step for every step, plus I-03 gate sources."""
     if not isinstance(func, dict):
         return {"name": name, "steps": [], "reserved": {}, "extra": {}, "unsupported_reserved": [],
                 "gate_sources": [], "problems": ["FUNCTION_NOT_OBJECT"]}
     split = split_function(func)
-    steps = [describe_step(s["key"], s["text"]) for s in split["steps"]]
+    steps = [describe_step(s["key"], s["text"], protocol) for s in split["steps"]]
     result = {"name": name, "steps": steps, "reserved": split["reserved"], "extra": split["extra"],
               "unsupported_reserved": split["unsupported_reserved"], "problems": []}
     em = split["reserved"].get("execute_mode")

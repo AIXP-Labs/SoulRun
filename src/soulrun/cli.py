@@ -327,7 +327,8 @@ def _main(arguments: list[str], as_json: bool) -> int:
         shown = printed.replace(f"\n\n{_blocks.SLIM_PROGRAM_HEADER}", f"\n\n{_screen.SCREEN_BLOCK}\n\n{_blocks.SLIM_PROGRAM_HEADER}", 1)
         shown = shown.replace("\nSHOW_THOUGHTS_FORWARDING=", f"\n{_screen.SCREEN_ASSERTION}\nSHOW_THOUGHTS_FORWARDING=", 1)
         if shown.count("[SOULRUN SCREEN]") == 1 and _screen.SCREEN_ASSERTION in shown \
-                and _render.size(shown) <= _render.print_cap() and _screen.mark(ctx.cache_dir):
+                and _render.size(shown) <= _render.print_cap() and ctx._delivery_turn is not None \
+                and _screen.mark(ctx.cache_dir, expected_turn=ctx._delivery_turn):
             printed = shown
     if args.json:
         payload = ctx.as_dict()

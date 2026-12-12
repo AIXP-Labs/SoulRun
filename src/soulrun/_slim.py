@@ -143,27 +143,29 @@ def _render(names, system: dict, functions: dict, intro: str = INTRO) -> str:
             + "\n```\n")
 
 
-def node_part(cache_dir, reply, *, room: int | None = None) -> str | None:
+def node_part(cache_dir, reply, *, room: int | None = None, expected_turn: dict | None = None) -> str | None:
     """What an engine reply's step needs and this turn was not given yet, as a short AISOP to print after the reply - or
     None: the turn was not started with the slim program, or nothing is missing. The record is updated. When the part
     does not fit in ``room`` (UTF-8 bytes left under the print cap after the reply), only a line naming it and the
     command that prints it comes back, and nothing is recorded as given."""
-    given = _records.read_delivered(cache_dir)
     wanted = groups_for(reply)
-    if given is None or not wanted:
+    if not wanted:
         return None
-    system, functions = _parts(wanted, given)
-    if not system and not functions:
-        return None
-    new = _names(system, functions)
-    table = delivery()
-    named = [name for name in wanted
-             if any(f"system:{k}" in new for k in table[name]["system"]) or any(f"functions:{f}" in new for f in table[name]["functions"])]
-    text = _render(named, system, functions)
-    if room is not None and len(text.encode("utf-8")) > room:
-        return not_printed(named, cache_dir)
-    _records.write_delivered(cache_dir, given | new)
-    return text
+    with _records.delivery_update(cache_dir, expected_turn=expected_turn) as (given, update):
+        if given is None:
+            return None
+        system, functions = _parts(wanted, given)
+        if not system and not functions:
+            return None
+        new = _names(system, functions)
+        table = delivery()
+        named = [name for name in wanted
+                 if any(f"system:{k}" in new for k in table[name]["system"]) or any(f"functions:{f}" in new for f in table[name]["functions"])]
+        text = _render(named, system, functions)
+        if room is not None and len(text.encode("utf-8")) > room:
+            return not_printed(named, cache_dir)
+        update(given | new)
+        return text
 
 
 def not_printed(names, cache_dir) -> str:
@@ -197,9 +199,9 @@ def part_for(names: list[str], cache_dir=None) -> str:
     system = {key: value for key, value in system_src.items() if key in sections}
     functions = {fn: value for fn, value in user_src["functions"].items() if fn in functions}
     if cache_dir is not None:
-        given = _records.read_delivered(cache_dir)
-        if given is not None:
-            _records.write_delivered(cache_dir, given | _names(system, functions))
+        with _records.delivery_update(cache_dir) as (given, update):
+            if given is not None:
+                update(given | _names(system, functions))
     return _render(names, system, functions, "the part of the engine program asked for; follow it as part of the "
                                              "program this turn started with")
 

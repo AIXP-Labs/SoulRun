@@ -201,3 +201,47 @@ def test_command_line_turn_and_the_print_cap(soulrun, agent, capsys, monkeypatch
     data = json.loads(out)
     assert code == 0 and data["program_form"] == "entry_path" and data["slim_fallback"] == "TOO_LONG_FOR_COMMAND_LINE"
     assert data["system_prompt"] == _blocks.system_prompt("entry_path") != _blocks.SLIM_SYSTEM_PROMPT
+
+
+def test_late_shell_output_does_not_change_current_turn_files(soulrun, agent, capsys, monkeypatch, tmp_path):
+    from soulrun import _api, _records, _render, _screen
+    from helpers import commit, route_payload, take_node
+
+    session = "late-shell"
+    old = soulrun(user_message=QUESTION, session_id=session, host_turn_id="old", **HOST)
+    assert commit(soulrun, old, route_payload(take_node(soulrun, old), "demo_aiap"))["status"] == "COMMITTED"
+    new = soulrun(user_message="继续", session_id=session, host_turn_id="new", **HOST)
+    assert old.cache_dir == new.cache_dir and old.program_form == new.program_form == "slim"
+    printed, entry = _render.for_shell(new)
+    assert printed == new.text and entry.read_text(encoding="utf-8") == new.text
+    delivered = _records.delivered_path(new.cache_dir)
+    current = delivered.read_bytes()
+    message = tmp_path / "late-shell-message.txt"
+    message.write_text(QUESTION, encoding="utf-8")
+    monkeypatch.setattr(_api, "run", lambda *args, **kwargs: old)
+    code, output, _ = _cli(capsys, "--user-message-file", str(message), "--keep-message-file")
+    assert code == 0 and "[SOULRUN SCREEN]" not in output and _screen.SCREEN not in _records.read_delivered(new.cache_dir)
+    assert delivered.read_bytes() == current and entry.read_text(encoding="utf-8") == new.text
+
+    monkeypatch.setattr(_render, "print_cap", lambda: 100)
+    fallback, saved = _render.for_shell(old)
+    assert _render.form_shown(old, fallback) == "entry_path" and saved is None
+    assert delivered.read_bytes() == current and entry.read_text(encoding="utf-8") == new.text
+
+
+def test_late_shell_output_checks_trace_on_a_reused_run_number(soulrun, agent, tmp_path):
+    from soulrun import _records, _render
+
+    old = soulrun(user_message=QUESTION, session_id="before-reuse", host_turn_id="same-id", **HOST)
+    cache = Path(old.cache_dir).resolve()
+    assert cache.is_relative_to(tmp_path.resolve())
+    cache.rename(tmp_path / "parked-before-reuse")
+    new = soulrun(user_message=QUESTION, session_id="after-reuse", host_turn_id="same-id", **HOST)
+    assert old.cache_dir == new.cache_dir and old.data["trace_id"] != new.data["trace_id"]
+    _, saved = _render.for_shell(new)
+    before = saved.read_bytes()
+    delivered = _records.delivered_path(new.cache_dir)
+    current = delivered.read_bytes()
+    text, old_saved = _render.for_shell(old)
+    assert text == old.text and old_saved is None
+    assert saved.read_bytes() == before and delivered.read_bytes() == current

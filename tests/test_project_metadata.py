@@ -9,6 +9,8 @@ import socket
 import sys
 import tomllib
 
+import pytest
+
 from conftest import ROOT
 from helpers import HOST, QUESTION, committed_files
 
@@ -52,22 +54,68 @@ def test_readme_pair_discloses_the_unfixed_windows_permission_boundary():
         assert all(value in section for value in (*versions, *phrases)), name
 
 
+def _network_imports(relative_path: str, tree: ast.Module) -> list[str]:
+    # This one parser import validates the endpoint before the host is asked to send anything.
+    approved = []
+    if relative_path == "src/soulrun/_host_search.py":
+        approved = [node for node in tree.body
+                    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "urllib.parse"
+                    and [(alias.name, alias.asname) for alias in node.names] == [("urlsplit", None)]]
+    allowed = approved[0] if len(approved) == 1 else None
+    blocked = []
+    for node in ast.walk(tree):
+        if node is allowed:
+            continue
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            names = [node.module or ""]
+        else:
+            continue
+        blocked.extend(n for n in names if n.split(".")[0] in NETWORK_MODULES)
+    return blocked
+
+
 def test_soulrun_and_its_engine_import_no_network_library():
-    """The README promises that SoulRun opens no network connection (Axiom 0 in SoulRun): none of its own modules,
-    and none of the engine's - the engine's tools run in the model's shell, outside any socket a test can refuse -
-    imports anything that could. A newer engine brought in is held to the same."""
+    """Apply the static import rule to every SDK and bundled engine file."""
     engine = ROOT / "src" / "soulrun" / "soulrun_aiap"
     paths = sorted((ROOT / "src" / "soulrun").glob("*.py")) + sorted(engine.rglob("*.py"))
     assert len(paths) > 40
     for path in paths:
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0:
-                names = [node.module or ""]
-            else:
-                continue
-            assert not [n for n in names if n.split(".")[0] in NETWORK_MODULES], (path.relative_to(ROOT).as_posix(), names)
+        name = path.relative_to(ROOT).as_posix()
+        blocked = _network_imports(name, ast.parse(path.read_text(encoding="utf-8")))
+        assert not blocked, (name, blocked)
+
+
+@pytest.mark.parametrize(("source", "blocked"), [
+    pytest.param("from urllib.parse import urlsplit", [], id="exact"),
+    pytest.param("import urllib", ["urllib"], id="package"),
+    pytest.param("import urllib.parse", ["urllib.parse"], id="whole-module"),
+    pytest.param("from urllib import parse", ["urllib"], id="package-from"),
+    pytest.param("from urllib.parse import urljoin", ["urllib.parse"], id="other-name"),
+    pytest.param("from urllib.parse import urlsplit, urljoin", ["urllib.parse"], id="mixed-names"),
+    pytest.param("from urllib.parse import urlsplit as split", ["urllib.parse"], id="aliased"),
+    pytest.param("from urllib.parse import *", ["urllib.parse"], id="wildcard"),
+    pytest.param("from urllib.parse import urlsplit\nfrom urllib.parse import urlsplit",
+                 ["urllib.parse", "urllib.parse"], id="duplicate"),
+    pytest.param("def later():\n    from urllib.parse import urlsplit", ["urllib.parse"], id="nested"),
+    pytest.param("from urllib.parse import urlsplit\nfrom urllib.request import urlopen",
+                 ["urllib.request"], id="separate-network-import"),
+    pytest.param("from urllib.parse import urlsplit\nimport json, socket",
+                 ["socket"], id="mixed-module-import"),
+    pytest.param("import ssl, http.client\nimport requests, httpx, aiohttp",
+                 ["ssl", "http.client", "requests", "httpx", "aiohttp"], id="network-modules"),
+])
+def test_network_import_guard_checks_exact_exception(source, blocked):
+    assert _network_imports("src/soulrun/_host_search.py", ast.parse(source)) == blocked
+
+
+@pytest.mark.parametrize("path", [
+    "src/soulrun/host.py",
+    "src/soulrun/soulrun_aiap/python_tools/lib/_host_search.py",
+])
+def test_network_import_guard_does_not_extend_to_other_files(path):
+    assert _network_imports(path, ast.parse("from urllib.parse import urlsplit")) == ["urllib.parse"]
 
 
 def test_a_call_opens_no_network_connection(soulrun, agent, monkeypatch):
@@ -86,8 +134,10 @@ def test_the_version_comes_from_the_package_and_the_engine_has_its_own(soulrun):
     records its version in every run)."""
     assert PYPROJECT["project"]["dynamic"] == ["version", "readme"]
     assert PYPROJECT["tool"]["hatch"]["version"]["path"] == "src/soulrun/__init__.py"
-    assert re.fullmatch(r"\d+\.\d+\.\d+", soulrun.__version__), soulrun.__version__
-    assert re.fullmatch(r"\d+\.\d+\.\d+", soulrun.ENGINE_VERSION), soulrun.ENGINE_VERSION
+    release = r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?"
+    assert re.fullmatch(rf"{release}(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?", soulrun.__version__), soulrun.__version__
+    assert re.fullmatch(rf"(?:{release}|\d+\.\d+\.\d+-(?:alpha|beta|rc)\.(?:0|[1-9]\d*))",
+                        soulrun.ENGINE_VERSION), soulrun.ENGINE_VERSION
 
 
 def test_a_package_index_gets_the_readme_with_every_link_absolute():

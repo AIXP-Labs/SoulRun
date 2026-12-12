@@ -310,3 +310,51 @@ def test_every_dispatch_door_is_in_the_interface_check(soulrun, monkeypatch):
     problems = _engine.interface_problems()
     assert "lib.engine_core.record_dispatch_task_event: missing" in problems
     assert "lib.dispatch_resource_context.resolve_parent: missing" in problems
+
+
+def test_observe_keeps_both_concurrent_delivery_records(soulrun, agent, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from soulrun import host
+
+    ctx = soulrun(user_message=QUESTION, session_id="parallel-delivery-observer", **HOST)
+    observer = host.engine("public_delivery_observer")
+    first_text, second_text = "first delivery", "second delivery"
+    first_ready, second_seen, release_first = Event(), Event(), Event()
+    write = observer.atomic_write_bytes
+    project = observer._reference_projection
+    first_digest = observer.sha256_bytes(first_text.encode("utf-8"))
+
+    def delay_first(path, data):
+        if json.loads(data)[-1]["public_sha256"] == first_digest:
+            first_ready.set()
+            assert release_first.wait(10), "first observer never released"
+        return write(path, data)
+
+    def signal_second(store, raw, *rest):
+        details = project(store, raw, *rest)
+        if raw == second_text:
+            second_seen.set()
+        return details
+
+    monkeypatch.setattr(observer, "atomic_write_bytes", delay_first)
+    monkeypatch.setattr(observer, "_reference_projection", signal_second)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(host.observe, ctx.cache_dir, first_text)
+        try:
+            assert first_ready.wait(10)
+            second = pool.submit(host.observe, ctx.cache_dir, second_text)
+            assert second_seen.wait(10)
+            # Hold the first write through the second observation's attempt to
+            # append. The unguarded observer loses the second record here.
+            from concurrent.futures import TimeoutError
+            try:
+                second.result(timeout=0.75)
+            except TimeoutError:
+                pass
+        finally:
+            release_first.set()
+        receipts = {first.result(timeout=10)["public_sha256"], second.result(timeout=10)["public_sha256"]}
+    history = json.loads((Path(ctx.cache_dir) / "_delivery.json").read_text(encoding="utf-8"))
+    assert len(history) == 2
+    assert {row["public_sha256"] for row in history} == receipts

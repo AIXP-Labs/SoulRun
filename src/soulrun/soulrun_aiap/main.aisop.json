@@ -6,7 +6,7 @@
       "axiom_0": "Human_Sovereignty_and_Wellbeing",
       "id": "soulrun_aiap.main",
       "name": "soulrun_aiap",
-      "version": "1.0.0",
+      "version": "1.0.3",
       "summary": "AISOP program executor with a single node protocol: next-node, do the node's work, node-commit. Python holds run state, writes every cache file and renders every public block; the model only executes AISOP steps and submits structured payloads.",
       "description": "v7 core rewrite (04 series docs 01/02). Pattern A single-file engine prompt. Runtime authority lives in python_tools/ (next_node.py, node_commit.py, gate_answer.py, render.py); this file only tells the model how to drive that protocol. Business programs (AIAP/AISP) are not modified; their steps are served per node by next-node together with input authority, permissions pre-check and gate detection. Human gates (sys.io.confirm/input/select, user_gate) are machine-detected and answered only through the host's gate-answer; the model never decides for the user.",
       "flow_format": "mermaid",

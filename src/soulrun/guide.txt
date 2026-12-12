@@ -18,8 +18,10 @@ WHAT COMES BACK
                           among them is the reply to send); "ask" - the argument set to None must be named first;
                           "cancel" - do nothing. No run was created and no other program was used. A run left by
                           another or an unknown engine build is asked about the same way (ENGINE_BUILD_MISMATCH; a
-                          machine turn gets that error instead); a reply of one cancel word ends it when it is of this
-                          engine version, and only that changes it.
+                          machine turn gets that error instead; for a human turn, endable is false).
+                          This build neither continues nor ends that run, even at the same engine version.
+                          To continue or end it, return to its original environment. If unavailable, keep
+                          the old run and use a new conversation for new work.
              "guide"      this text.
   ctx.text        everything the model needs for this turn.
   ctx.cache_dir   the run this turn belongs to.
@@ -51,11 +53,14 @@ ARGUMENTS (all optional)
                without the human's choice.
   agent_dir    the folder that holds the programs (its aiap/ and aisp/). Not given: SOULRUN_AGENT_DIR, else the
                current folder.
-  soulrun_cache_dir  the folder the runs are kept in. Not given: SOULRUN_CACHE_DIR, else
+  soulrun_cache_dir  the folder the runs are kept in. Without managed roots, default: SOULRUN_CACHE_DIR, else
                <agent_dir>/.soulrun_cache. A named one is used as it is; it must be new, empty or already
-               SoulRun's. One SoulRun creates carries a .gitignore to reduce accidental inclusion of run data;
-               it does not untrack files, prevent forced inclusion or restrict access. Deleting the folder deletes
-               the runs. (cache_dir is one run inside it.)
+               SoulRun's. SoulRun attempts to write a .gitignore when it creates or first takes over a folder
+               without one; check that it was written. It does not untrack files, prevent forced inclusion or
+               restrict access. Deleting the folder deletes the runs. (cache_dir is one run inside it.)
+               Optional SOULRUN_MANAGED_CACHE_PARENT: an existing absolute directory outside cache trees.
+               The verified engine digest names the child root. Explicit roots must match; an empty parent
+               is invalid. This separates builds, not users. It does not migrate runs or change permissions.
   user_id, channel, model, host_fences, host_tools, human_turn, host_turn_id, origin_type
                what a host knows about the turn; a host reports its abilities truthfully. A turn that is not
                the human's (human_turn=False) never answers a gate: at a run waiting at one (WAITING_USER, even
@@ -65,13 +70,18 @@ ARGUMENTS (all optional)
                a broken connection on a run still RUNNING the engine only records it.
                Not giving host_tools means sub-agent capability is assumed. A host without managed dispatch
                must report that fact (on the command line: --host-tool agent=false). This is not a sandbox
-               disabling a model CLI's unrelated native tools.
+               disabling a model CLI's unrelated native tools. Inline execution is not a fallback for an
+               entry requiring an agent.
   slim_program  on by default: the slim engine program (engine_node.aisop.json) in ctx.text. False (or
                SOULRUN_SLIM_PROGRAM=false, or --no-slim-program) gives the entry-path form, SoulBot's text.
   inline_program  experimental, off: hand over the whole main program; it turns the slim form off. Not
                together with slim_program=True.
 
 FOR HOSTS (from soulrun import host)
+  Show a guide or ctx.doubt locally. Do not query a model or call after_turn for these.
+  An unresolved reference stays in the text. Do not report a menu delivered on the strength of a
+  placeholder. Wait for successful display. If you do not store a transcript, pass
+  response_persisted=False to after_turn; this does not prevent delivery recording.
   Every turn: a text_only turn without ctx.doubt goes to the model too. The model writes every public block
   as one reference line; show the human host.expand_refs(reply, cache_dir=ctx.cache_dir), then call
   host.after_turn(cache_dir, reply) - it also marks a shown question's menu delivered, and the engine
@@ -120,7 +130,9 @@ ENGINE COMMANDS
   On a command line no host program shows the human the blocks the engine names by reference lines: you do.
   After each reply SoulRun prints their text under [SOULRUN FOR THE HUMAN]; print it on the screen, in full.
   soulrun --expand <reference> --cache-dir <run>     one block's text on request
-  The --user-message-file goes into the run's folder once the turn has its run (--keep-message-file leaves it).
+   Once the turn has a run, SoulRun attempts to move the --user-message-file into the run's folder. With
+   --keep-message-file or no run, the file stays; if the move fails, the file can remain at its original path.
+   Use standard input or a private file for sensitive text and check the original path.
 
 THE BUSINESS PROGRAM
   soulrun --program --cache-dir <run>            the program the run is bound to, as JSON: main graph, node

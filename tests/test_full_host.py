@@ -282,3 +282,233 @@ def test_a_turn_with_any_text_only_key_gets_no_entry_block_in_the_entry_path_for
         assert blocks[-1].startswith("[TURN EXECUTION ASSERTION]") and "FIRST_RESPONSE_MUST_BE=text" in blocks[-1], key
     plain = _blocks.build(base)
     assert not _blocks.runs_nothing(base) and plain[1].startswith("[EXECUTE ENGINE ENTRY]")
+
+
+def _start_judges_together(monkeypatch, stop_flow):
+    """Join the two callers before their first use of the judge path's native lock."""
+    from contextlib import contextmanager
+    from threading import Barrier, local
+
+    lock = stop_flow.lifecycle_lock
+    ready = Barrier(2, timeout=10)
+    caller = local()
+
+    @contextmanager
+    def simultaneous(cache_dir):
+        if not getattr(caller, "entered", False):
+            caller.entered = True
+            ready.wait()
+        with lock(cache_dir):
+            yield
+
+    monkeypatch.setattr(stop_flow, "lifecycle_lock", simultaneous)
+
+
+def test_two_concurrent_rejected_judges_keep_both_attempts(soulrun, agent, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from soulrun import host
+
+    ctx = soulrun(user_message=QUESTION, session_id="stop-rejected-race", **HOST)
+    stop_flow = host.engine("lib.stop_flow")
+    _start_judges_together(monkeypatch, stop_flow)
+
+    def judge(reason):
+        return stop_flow.decide_stop(ctx.cache_dir, "s-1", "j1", "ask", reason=reason)
+
+    index = _index(ctx)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(judge, ["first", "second"]))
+    assert [reply["code"] for reply in replies] == ["STOP_NOT_PENDING", "STOP_NOT_PENDING"]
+    archive = stop_flow.stop_state.read_decision(ctx.cache_dir, "s-1", "j1")
+    assert archive["accepted"] is None
+    assert {attempt["reason"] for attempt in archive["attempts"]} == {"first", "second"}
+    assert len(archive["attempts"]) == 2
+    assert _index(ctx) == index
+
+
+@pytest.mark.parametrize("proposals", [("ask", "ask"), ("continue", "continue"), ("ask", "continue")])
+def test_only_one_competing_stop_judge_controls_the_same_pending_decision(soulrun, agent, monkeypatch, proposals):
+    from concurrent.futures import ThreadPoolExecutor
+    from soulrun import host
+
+    session = "stop-accepted-race"
+    ctx = soulrun(user_message=QUESTION, session_id=session, **HOST)
+    assert host.stop(ctx.cache_dir, "host-run-race")["action"] == "STOPPED"
+    judged = soulrun(user_message="等一下，我想换个话题", session_id=session, **HOST)
+    assert judged.data.get("stop_judge")
+    stop_id, judge_id = judged.data["stop_id"], judged.data["judge_id"]
+    cache = Path(ctx.cache_dir)
+    stop_flow = host.engine("lib.stop_flow")
+    _start_judges_together(monkeypatch, stop_flow)
+
+    def judge(item):
+        idx, decision = item
+        reason = f"proposal {idx}"
+        parameters = {"recommendation": "continue_run", "explanation": reason} if decision == "ask" else {}
+        return stop_flow.decide_stop(cache, stop_id, judge_id, decision, reason=reason, **parameters)
+
+    original = _index(ctx)
+    original_waits = sum(item["code"] == "HUMAN_STOP_WAIT" for item in original["anomalies_summary"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(judge, enumerate(proposals)))
+    succeeded = [i for i, reply in enumerate(replies) if reply["status"] in ("GATE", "CONTINUE")]
+    assert len(succeeded) == 1, replies
+    winner = succeeded[0]
+    loser = 1 - winner
+    assert replies[loser]["status"] == "REJECTED" and replies[loser]["code"] == "STOP_NOT_PENDING"
+    accepted = "ask" if replies[winner]["status"] == "GATE" else "continue"
+    archive = stop_flow.stop_state.read_decision(cache, stop_id, judge_id)
+    assert archive["accepted"]["decision"] == accepted == proposals[winner]
+    assert archive["accepted"]["reason"] == f"proposal {winner}"
+    assert [(attempt["reason"], attempt["accepted"]) for attempt in archive["attempts"]] == [
+        (f"proposal {winner}", True), (f"proposal {loser}", False)
+    ]
+    final = _index(ctx)
+    waits = sum(item["code"] == "HUMAN_STOP_WAIT" for item in final["anomalies_summary"])
+    menu = cache / "_public" / f"menu.stop-{stop_id.split('-', 1)[1]}.txt"
+    if accepted == "ask":
+        assert menu.is_file() and f"proposal {winner}" in menu.read_text(encoding="utf-8")
+        assert f"proposal {loser}" not in menu.read_text(encoding="utf-8")
+        assert waits == original_waits
+        assert final == original
+    else:
+        assert not menu.exists()
+        assert waits == original_waits + 1
+        assert final["host"]["entry_mode"] == "stopped_continue"
+
+
+def test_stop_judge_refuses_missing_indexes_without_creating_a_run(soulrun, tmp_path):
+    from soulrun import host
+
+    cache = tmp_path / "missing-run"
+    stop_flow = host.engine("lib.stop_flow")
+    assert stop_flow.decide_stop(cache, "bad", "j1", "ask")["code"] == "STOP_NOT_PENDING"
+    with pytest.raises(stop_flow.RunStoreError) as fault:
+        stop_flow.decide_stop(cache, "s-1", "j1", "ask")
+    assert fault.value.code == "INDEX_MISSING"
+    assert not cache.exists()
+
+
+@pytest.mark.parametrize("invocations", [("same", "same"), ("first", "second")])
+def test_parallel_host_stops_share_one_record(soulrun, agent, monkeypatch, invocations):
+    from concurrent.futures import ThreadPoolExecutor
+    from soulrun import host
+
+    ctx = soulrun(user_message=QUESTION, session_id="parallel-host-stops", **HOST)
+    flow = host.engine("lib.stop_flow")
+    _start_judges_together(monkeypatch, flow)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        actions = {row["action"] for row in pool.map(lambda event: host.stop(ctx.cache_dir, event), invocations)}
+    expected = "ALREADY_STOPPED" if invocations[0] == invocations[1] else "RESTOPPED"
+    assert actions == {"STOPPED", expected}
+    active = flow.read_lifecycle(ctx.cache_dir)["stop"]
+    assert active["stop_id"] == "s-1" and active["restops"] == len(set(invocations)) - 1
+    assert set(active["host_run_ids"]) == set(invocations)
+
+
+@pytest.mark.parametrize("decision", ["ask", "continue"])
+def test_host_restop_reloads_a_judge_committed_while_waiting(soulrun, agent, monkeypatch, decision):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event, current_thread
+    from soulrun import host
+
+    session = "stop-after-judge"
+    ctx = soulrun(user_message=QUESTION, session_id=session, **HOST)
+    cache = Path(ctx.cache_dir)
+    host.stop(cache, "first")
+    judged = soulrun(user_message="等一下，我想换个话题", session_id=session, **HOST)
+    sid, jid = judged.data["stop_id"], judged.data["judge_id"]
+    flow = host.engine("lib.stop_flow")
+    stop_ready, release_stop = Event(), Event()
+    original_lock = flow.lifecycle_lock
+    @contextmanager
+    def ordered(path):
+        if current_thread().name.startswith("later-stop") and not stop_ready.is_set():
+            stop_ready.set()
+            assert release_stop.wait(8)
+        with original_lock(path):
+            yield
+    monkeypatch.setattr(flow, "lifecycle_lock", ordered)
+    options = {"recommendation": "continue_run", "explanation": "native order"} if decision == "ask" else {}
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="later-stop") as pool:
+        later = pool.submit(host.stop, cache, "second")
+        try:
+            assert stop_ready.wait(8)
+            accepted = flow.decide_stop(cache, sid, jid, decision, **options)
+        finally:
+            release_stop.set()
+        stopped = later.result(timeout=8)
+    life = flow.read_lifecycle(cache)
+    if decision == "ask":
+        assert accepted["status"] == "GATE" and stopped["state"] == "GATED"
+        assert life["stop"]["gate"]["question_id"] == accepted["question_id"]
+        assert life["stop"]["host_run_ids"] == ["first", "second"]
+    else:
+        assert accepted["status"] == "CONTINUE" and stopped["stop_id"] == "s-2"
+        assert life["stops"][-1]["resolution"]["judge_id"] == jid
+        assert life["stop"]["host_run_ids"] == ["second"]
+
+
+def test_stop_ids_advance_past_the_retained_window(soulrun, agent):
+    from soulrun import host
+
+    session = "long-stop-history"
+    ctx = soulrun(user_message=QUESTION, session_id=session, **HOST)
+    cache = Path(ctx.cache_dir)
+    flow = host.engine("lib.stop_flow")
+    for number in range(1, flow.STOPS_MAX + 3):
+        opened = host.stop(cache, f"host-cancel-{number}", session_id=session)
+        assert opened["stop_id"] == f"s-{number}"
+        judged = soulrun(user_message="等一下，我想换个话题", session_id=session, **HOST)
+        assert judged.data["stop_id"] == opened["stop_id"]
+        old_judge = judged.data["judge_id"]
+        decided = flow.decide_stop(cache, opened["stop_id"], old_judge, "continue")
+        assert decided["status"] == "CONTINUE"
+    life = flow.read_lifecycle(cache)
+    assert len(life["stops"]) == flow.STOPS_MAX
+    assert life["stops"][0]["stop_id"] == "s-2"
+    assert life["stop"]["stop_id"] == f"s-{flow.STOPS_MAX + 2}"
+    assert len(list((cache / "_stop").glob("*.j1.json"))) == flow.STOPS_MAX + 2
+
+
+@pytest.mark.parametrize("source", ["restart", "supply"])
+def test_host_question_ids_advance_past_retained_stops(soulrun, agent, source):
+    from soulrun import host
+
+    ctx = soulrun(user_message=QUESTION, session_id=f"long-history-{source}", **HOST)
+    cache = Path(ctx.cache_dir)
+    flow = host.engine("lib.stop_flow")
+    flow.write_lifecycle(cache, stops=[{"stop_id": f"s-{n}"} for n in range(17, 17 + flow.STOPS_MAX)])
+    if source == "restart":
+        opened = host.open_restart_question(cache, instance_started_at=FAR_FUTURE)
+    else:
+        supply = host.engine("lib.supply_flow")
+        opened = supply.open_supply_question(cache, _index(ctx), error_code="RATE_LIMIT",
+            error_details={"supply_kind": "rate_limit"}, invocation_id="host-supply", attempts=1,
+            progress_mark={}, since=None)
+    assert opened["question_id"] == f"{source}-{17 + flow.STOPS_MAX}"
+    assert flow.read_lifecycle(cache)["stop"]["stop_id"] == f"s-{17 + flow.STOPS_MAX}"
+
+
+@pytest.mark.parametrize("mode", ["duplicate", "handover"])
+def test_host_stop_already_recorded_does_not_wait_for_writers(soulrun, agent, monkeypatch, mode):
+    from soulrun import host
+
+    session = "existing-stop-read-only"
+    ctx = soulrun(user_message=QUESTION, session_id=session, **HOST)
+    cache = Path(ctx.cache_dir)
+    flow = host.engine("lib.stop_flow")
+    host.stop(cache, "first", session_id=session)
+    if mode == "handover":
+        stop = flow.read_lifecycle(cache)["stop"]
+        stop["state"] = "HANDOVER"
+        flow.write_lifecycle(cache, stop=stop)
+    before = (cache / "_host_lifecycle.json").read_bytes()
+    def lock_is_unnecessary(*args, **kwargs):
+        raise AssertionError("existing host stop tried to acquire a write lock")
+    monkeypatch.setattr(flow, "lifecycle_lock", lock_is_unnecessary)
+    event = "first" if mode == "duplicate" else "second"
+    result = host.stop(cache, event, session_id=session)
+    assert result["action"] == "ALREADY_STOPPED" and result["stop_id"] == "s-1"
+    assert (cache / "_host_lifecycle.json").read_bytes() == before

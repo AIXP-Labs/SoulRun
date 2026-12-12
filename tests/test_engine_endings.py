@@ -103,8 +103,10 @@ def test_every_host_authorised_end_writes_the_accepted_facts_notice(agent, soulr
 
 
 def test_one_x_versions_keep_the_inherited_feature_set(subprocess_env, tmp_path):
-    out = child(tmp_path, subprocess_env, "revision", "1.0.0", "1.2.3", "7.0.0-alpha.140", "2.0.0", "1.0", "")
-    assert out["matches"] == {"1.0.0": 155, "1.2.3": 155, "7.0.0-alpha.140": 140, "2.0.0": None, "1.0": None, "": None}
+    out = child(tmp_path, subprocess_env, "revision", "1.0.0", "1.2.3", "1.1.0rc3", "1.1.0-rc.4",
+                "7.0.0-alpha.140", "2.0.0", "1.1.0-rc.04", "1.0", "")
+    assert out["matches"] == {"1.0.0": 155, "1.2.3": 155, "1.1.0rc3": 155, "1.1.0-rc.4": 155,
+                              "7.0.0-alpha.140": 140, "2.0.0": None, "1.1.0-rc.04": None, "1.0": None, "": None}
 
 
 def test_run_numbers_follow_their_own_root_only(subprocess_env, tmp_path):

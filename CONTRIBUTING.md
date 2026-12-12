@@ -10,9 +10,9 @@ Thank you for your interest in contributing to SoulRun!
 >
 > This policy may be revisited in the future.
 
-> **Stage Status (V1.0.1)**
+> **Stage Status (V1.0.2)**
 >
-> SoulRun's current version: V1.0.1, an unreleased maintenance candidate; the bundled engine remains 1.0.0. The processes below describe the *target* development model. Initial decisions are made by AIXP Labs core maintainers; community discussion period scales as the contributor base grows.
+> SoulRun's current version: V1.0.2, as recorded in the [changelog](CHANGELOG.md#102---released-2026-12-12); the bundled engine is version 1.0.3. The processes below describe the *target* development model. Initial decisions are made by AIXP Labs core maintainers; community discussion period scales as the contributor base grows.
 
 ## How to Contribute
 
@@ -21,9 +21,10 @@ Thank you for your interest in contributing to SoulRun!
 - Use [GitHub Issues](https://github.com/AIXP-Labs/SoulRun/issues) to report bugs, suggest features, or propose new examples
 - Report a security vulnerability privately, as [SECURITY.md](SECURITY.md) describes, never in a public issue
 - Include the output of `soulrun --version` (SoulRun's version and the engine's), your OS, the host, and the model CLI tool version
-- Include `soulrun --doctor --json` when a run does not start; review it for private folder names before posting
+- Run `soulrun --doctor --json` locally. Share only the failing check name, status and sanitized error category.
+  Keep raw diagnostics, logs, JUnit reports, paths and session IDs private.
 - Provide minimal reproduction steps
-- For AISOP / AIAP / AISP-related issues, link to the relevant `.aisop.json` file
+- For AISOP / AIAP / AISP issues, link only to a public program or supply a synthetic example
 - Never attach run data from `soulrun_cache_dir`: it holds the user's own words
 
 ### Discussion-Driven Development
@@ -128,6 +129,9 @@ python tools/check_docs.py
 python -m pytest -rs
 ```
 
+To reproduce Windows CI, use `python -m pytest -rs -n 3 --dist=load --maxschedchunk=4` for both
+source and installed suites. Ubuntu runs serially. Keep the per-test timeout unchanged.
+
 Coverage of SoulRun's own code (configured in `pyproject.toml`: `src/soulrun`, the engine left out):
 `python -m coverage run -m pytest`, then `python -m coverage report`. This does not measure the tools under
 `tools/`: the configuration includes `src/soulrun` only, and several tool tests run a tool from a temporary copy of
@@ -141,12 +145,16 @@ python -m pip install -e ".[release]"
 python -m build
 python tools/check_dist.py
 python -m twine check --strict dist/*
-python -m venv <clean env>                                                      # a clean environment
-<clean env>/bin/python -m pip install "dist/soulrun-<version>-py3-none-any.whl[dev]"   # the wheel and its test tools
-<clean env>/bin/soulrun --version
-<clean env>/bin/soulrun --verify-engine
-SOULRUN_TEST_INSTALLED=1 <clean env>/bin/python -m pytest -rs                   # Scripts/ in place of bin/ on Windows
+check=$(mktemp -d) || exit 1
+python -m venv "$check"
+"$check/bin/python" -m pip install "dist/soulrun-1.0.2-py3-none-any.whl[dev]"
+"$check/bin/python" -m soulrun --version
+"$check/bin/python" -m soulrun --verify-engine
+SOULRUN_TEST_INSTALLED=1 "$check/bin/python" -m pytest -rs
 ```
+
+This Bash example assumes an empty `dist/` before building. For PowerShell see [INSTALL.md](INSTALL.md),
+section 7, using `dist/` instead of `release-dist/`. Stop on any error. Match the wheel name to the build.
 
 `tools/check_dist.py` fails when the wheel carries anything other than SoulRun's own files and exactly the
 engine files the manifest installs (each with its recorded SHA-256), when a runtime dependency appears, when a
@@ -237,4 +245,4 @@ Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.1. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. www.soulrun.dev

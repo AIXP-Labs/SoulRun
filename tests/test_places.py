@@ -172,7 +172,7 @@ ENDINGS_UNDER_THE_LOCK = {
     "DESIGNATED_RUN_UNFINISHED": (True, dict(user_message=QUESTION, aiap="other_aiap")),
     "ENGINE_BUILD_MISMATCH": (True, dict(user_message="另外一件事")),
     "ENGINE_BUILD_MISMATCH error": (True, dict(user_message="另外一件事", human_turn=False)),
-    "ENGINE_BUILD_RUN_ENDED": (True, dict(user_message="取消")),
+    "ENGINE_BUILD_MISMATCH cancellation": (True, dict(user_message="取消")),
 }
 
 
@@ -193,10 +193,18 @@ def _first_call_under_the_lock(soulrun, folder: Path, ending: str, *, owners_ign
     arguments = dict(arguments)
     if "cache_dir" in arguments:
         arguments["cache_dir"] = folder / ".execution_cache" / arguments["cache_dir"]
+    cancellation = ending == "ENGINE_BUILD_MISMATCH cancellation"
+    run_data = folder / ".execution_cache"
+    if cancellation:
+        before = {path.relative_to(run_data): path.read_bytes() for path in run_data.rglob("*") if path.is_file()}
+        assert before
     try:
         ctx = soulrun(session_id="first", soulrun_cache_dir=folder, **arguments, **HOST)
     except soulrun.UsageError as error:
         return error.code, None
+    if cancellation:
+        assert ctx.doubt["endable"] is False
+        assert {path.relative_to(run_data): path.read_bytes() for path in run_data.rglob("*") if path.is_file()} == before
     return ctx.doubt["code"], ctx.text
 
 

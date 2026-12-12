@@ -25,9 +25,13 @@ def record(cache_dir,tool,error, *, disposition=None, recovery=None, observation
     from . import engine_core as ec
     if error.code not in policy()['non_retryable']:return None
     store=RunStore(cache_dir)
-    try:index=store.read_index()
-    except Exception:return None
-    if index.get('engine_version')!=ec.ENGINE_VERSION or (index.get('run_state') in ec.TERMINAL_STATES and not disposition):return None
+    try:
+        index = store.read_index()
+        ec.program_guard.assert_run_version(index, writable=True)
+    except (RunStoreError, ec.EngineError, OSError, ValueError):
+        return None
+    if index.get('engine_version') != ec.ENGINE_VERSION or (index.get('run_state') in ec.TERMINAL_STATES and not disposition):
+        return None
     if observation is not None:
         import copy
         observed=copy.deepcopy(observation)

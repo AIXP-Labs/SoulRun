@@ -23,7 +23,7 @@ def preserve_request(store, observed):
         else:
             raw = text.encode('utf-8')
             relative = '_fault_payload/sha256-' + hashlib.sha256(raw).hexdigest() + '.json'
-            from .run_store import read_bytes, _regular_path
+            from .run_store import read_bytes, _regular_path, os_path
             path = store.cache_dir / relative
             with write_observation.maintenance():
                 path.parent.mkdir(exist_ok=True)
@@ -32,7 +32,7 @@ def preserve_request(store, observed):
                 if not _regular_path(path):
                     raise ValueError('payload evidence path is not regular')
                 try:
-                    with path.open('xb') as stream:
+                    with open(os_path(path), 'xb') as stream:
                         stream.write(raw)
                         stream.flush()
                         __import__('os').fsync(stream.fileno())

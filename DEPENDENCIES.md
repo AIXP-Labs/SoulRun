@@ -8,9 +8,9 @@ engine's text expects to find on a machine, the CI pins, and the commands requir
 
 For the Chinese version, see [DEPENDENCIES_CN.md](DEPENDENCIES_CN.md).
 
-This 1.0.1 review keeps every declared constraint unchanged. Current candidate results, skips and conditional
-inheritance are in the [local qualification summary](README.md#soulrun-101-local-qualification); they do not
-qualify a different resolved environment. The dated upstream review below is not a new transitive audit.
+The 1.0.2 update keeps the existing constraints and adds `pytest-xdist` to `dev` only. See the
+[local qualification summary](README.md#soulrun-102-local-qualification) for the current build scope.
+The dated results below apply to their recorded inputs.
 
 ## 1. Version Policy
 
@@ -26,6 +26,9 @@ qualify a different resolved environment. The dated upstream review below is not
   `tools/extra_requirements.py`, and the test tools as the `dev` extra: the source tree's in the test job, the
   built wheel's in the package job. Neither the workflow nor an install command in INSTALL.md, the contribution
   guides or this document writes a range of its own; a test checks this.
+- On Windows, both CI jobs run the same full suite with three `pytest-xdist` workers. Ubuntu runs it
+  serially. The package job has 45 minutes on both platforms for the build, install and full suite.
+  The 40-minute source job limit and the per-test timeout are unchanged.
 - The engine is pinned by content, not by a package version: `src/soulrun/engine_manifest.json` records its
   version and the SHA-256 of every file.
 - GitHub Actions are pinned to immutable commit SHAs; the release tags are retained in comments for
@@ -37,8 +40,8 @@ qualify a different resolved environment. The dated upstream review below is not
 
 | Surface | Supported range | Versions verified locally |
 |---|---|---|
-| SoulRun Python | `requires-python = ">=3.11"` declares a minimum, not an upper bound | November 12 frozen 1.0.1 candidate: Windows and Ubuntu source suites on 3.11–3.15, each separately, plus both 3.12 cold installations; skips and later tooling changes require their own exact-input accounting |
-| CI matrix | tests: Ubuntu and Windows × 3.11, 3.12, 3.13, 3.14, 3.15; package build and tests of the installed wheel: Ubuntu and Windows × 3.12 | 12 configured jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml); the exact 1.0.1 release commit still needs its own hosted result. Local checks and older 1.0.0 CI cannot substitute for it |
+| SoulRun Python | `requires-python = ">=3.11"` declares a minimum, not an upper bound | 1.0.2: Windows and Ubuntu source suites on 3.11–3.15, installed wheel on 3.12. Python 3.16.0a2 was a separate local compatibility check, not a supported CI target or a full development toolchain qualification. |
+| CI matrix | tests: Ubuntu and Windows × 3.11, 3.12, 3.13, 3.14, 3.15; package build and tests of the installed wheel: Ubuntu and Windows × 3.12 | 12 configured jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml); the exact 1.0.2 release commit needs its own hosted result. Local checks and older 1.0.0 CI cannot substitute for it |
 | The `python` a model's shell finds (every engine tool in the entry-path form; a sub-agent's engine tools and a program's own `python ...` tools in every form) | a compatible Python; use an interpreter meeting SoulRun's declared minimum, and any program-specific requirements | reported by `soulrun --doctor`: none found is a `FAIL` in every form; discovery alone does not qualify a business program |
 
 The following is retained **November 11 history**, not the latest 1.0.1 measurement. The checks on digest `9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`
@@ -58,12 +61,13 @@ None. Installing SoulRun installs SoulRun and the engine files listed in its man
 
 ### Development and release groups
 
-| Extra | Package | Constraint | Recorded tool version (2026-11-11 review) |
+| Extra | Package | Constraint | Recorded tool version (2026-11-11 unless noted) |
 |---|---|---|---|
 | `dev` | coverage[toml] | `>=7.15.2,<8` | 7.17.2 (Windows QA) |
 | `dev` | mypy | `>=1.19.1,<2` | 1.20.2 (Windows QA) |
 | `dev` | pytest | `>=9.1.1,<10` | 9.2.0 (Windows QA) |
 | `dev` | pytest-timeout | `>=2.4.0,<3` | 2.4.0 |
+| `dev` | pytest-xdist | `>=3.8.0,<4` | 3.8.0 (Windows CI repair) |
 | `dev` | ruff | `>=0.16.0,<0.17` | 0.16.10 |
 | `dev` | tzdata | `>=2024.1` | 2026.6 (Windows QA) |
 | `release` | build | `>=1.5.0,<2` | 1.5.0 (prior frozen-artifact build environment) |
@@ -90,7 +94,7 @@ python -m pip check
 
 | Item | Value |
 |---|---|
-| Engine | SoulRun engine `1.0.0` (`soulrun.ENGINE_VERSION`) |
+| Engine | SoulRun engine `1.0.3` (`soulrun.ENGINE_VERSION`) |
 | Location | `src/soulrun/soulrun_aiap/`: the runtime files only, every one installed with the package |
 | Record | `src/soulrun/engine_manifest.json`: version, source form (`canonical` or `legacy-clean`), the SHA-256 of every file and the digest of the whole list |
 | Fingerprint | `soulrun --engine-info`: `installed_digest` as the manifest records it, and `installed_digest_now` worked out from the files themselves |
@@ -150,14 +154,13 @@ python -m pip install -e ".[release]"     # CI installs the same extra through t
 python -m build
 python tools/check_dist.py                # every soulrun-* file in dist/
 python -m twine check --strict dist/*
-python -m venv <clean env>
-<clean env>/bin/python -m pip install "dist/soulrun-<version>-py3-none-any.whl[dev]"
-<clean env>/bin/soulrun --version
-<clean env>/bin/soulrun --verify-engine
-SOULRUN_TEST_INSTALLED=1 <clean env>/bin/python -m pytest -rs
 ```
 
-On Windows, use `Scripts\` in place of `bin/`. A release is built into a new, empty folder, its two files
+Then test the wheel in a **new environment** with `SOULRUN_TEST_INSTALLED=1`. Use the
+[Bash commands](CONTRIBUTING.md) or the [PowerShell example](INSTALL.md) in section 7, taking the wheel from
+`dist/` for the commands above. Windows uses `-n 3 --dist=load --maxschedchunk=4` for both suites; Ubuntu runs serially.
+
+A release is built into a new, empty folder, its two files
 checked by name (with `twine check --strict`), their sizes and SHA-256 recorded, and only those two files
 uploaded, never a wildcard: see [INSTALL.md](INSTALL.md), sections 7 to 9. Uploads to TestPyPI and PyPI are
 made by a maintainer, by hand.

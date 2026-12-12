@@ -14,7 +14,7 @@ process list and the shell's history would show them.
 It sees none of the model's tool calls, so it reports none of the sub-agent events a host must report through the
 sub-agent doors of ``soulrun.host`` (``dispatches_nodes``, ``observe_agent_start``, ``observe_agent_return``, ...):
 it tells the engine its model starts no sub-agents (``host_tools={"agent": False}``), whatever the provider. The
-engine then hands no node to a sub-agent: a program meant for sub-agents runs every node in the main conversation.
+engine can run a node inline only where the program permits it. An entry requiring an agent can be refused.
 
 Running it calls a real model and uses that model's quota. Nothing in SoulRun's tests runs it; the
 tests drive ``one_turn`` with a stand-in session, and ``_main`` with a stand-in for SoulACP.
@@ -38,8 +38,8 @@ class Turn:
     ctx: soulrun.Ctx
     reply: str | None          # what the model said; None when the model was not asked
     run_state: str | None      # RUNNING, WAITING_USER, COMPLETED ... after the turn
-    needs_human: bool          # True: show ``shown`` to the human and wait for the answer
-    shown: str                 # what the human should see
+    needs_human: bool          # True: wait for the human's answer
+    shown: str                 # text already printed by one_turn
 
 
 def prompt_for(ctx: soulrun.Ctx, message: str) -> str:
@@ -57,25 +57,33 @@ async def one_turn(session, message: str, *, conversation: str, model: str | Non
                   host_tools={"agent": False},                     # and reports no sub-agent events: it starts none
                   **places)
 
-    if ctx.doubt:                                                  # a question before any run exists: the model is not asked
-        return Turn(ctx=ctx, reply=None, run_state=None, needs_human=True, shown=ctx.text)
+    if ctx.kind == "guide" or ctx.doubt:
+        print(ctx.text, flush=True)
+        return Turn(ctx=ctx, reply=None, run_state=None, needs_human=bool(ctx.doubt), shown=ctx.text)
 
     # program: the model drives the engine; text_only: it answers in text and runs no command. Both go to the model.
     reply = await session.query(prompt_for(ctx, message), user_id=conversation)
     shown = host.expand_refs(reply, cache_dir=ctx.cache_dir)       # a menu, a block, the final answer: as text
-    state = host.after_turn(ctx.cache_dir, reply)["run_state"]    # every turn: it also marks a shown question delivered
+    if "⟦engine:" in shown:
+        raise RuntimeError("Unresolved engine reference; delivery not recorded")
+    # after_turn can mark a question delivered. Print first; this host saves no transcript.
+    print(shown, flush=True)
+    state = host.after_turn(ctx.cache_dir, reply, response_persisted=False)["run_state"]
     waiting = state == "WAITING_USER" or host.open_question(ctx.cache_dir) is not None
     return Turn(ctx=ctx, reply=reply, run_state=state, needs_human=waiting, shown=shown)
 
 
 async def _main(arguments) -> int:
-    from soulacp import ManagedSession                             # imported here: SoulRun itself does not need it
-
     source = arguments.message_file
     message = sys.stdin.buffer.read().decode("utf-8") if source == "-" else Path(source).read_text(encoding="utf-8")
+    if not message.strip():
+        print(soulrun().text, flush=True)
+        return 0
+
+    from soulacp import ManagedSession                             # imported here: SoulRun itself does not need it
+
     async with ManagedSession(provider=arguments.provider, model=arguments.model) as session:
         turn = await one_turn(session, message, conversation=arguments.conversation, model=arguments.model)
-        print(turn.shown)
         if turn.needs_human:
             print("\n-- waiting for your answer; run again with the same --conversation and the answer in the file", file=sys.stderr)
     return 0

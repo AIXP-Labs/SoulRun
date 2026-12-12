@@ -40,6 +40,8 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   is what the host sends: `ctx.text` and the user's words go to the host's model
   provider under that provider's policy. Minimize submitted data and review the
   provider's retention, approval, sandbox, and network settings.
+  A host-supplied search transport or an external program tool may itself send data. Verify its actual
+  destination, approved inputs and logging policy separately. A capability flag does not grant permission.
 - Run data in `soulrun_cache_dir` holds the conversation: the user's messages, the
   model's reports, gate questions and answers. `.soulrun/entries/<N>.txt` keeps the
   full text of a turn printed by the command line. SoulRun does not encrypt any of
@@ -54,22 +56,25 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   and macOS a run folder SoulRun creates is readable by its owner only (700);
   `soulrun --doctor` warns when other users can open it.
 - Windows retains the same `0o700` creation policy. Python 3.11.10 / 3.12.4 and later minor series can apply a
-  protected DACL that a restricted token cannot use; this limitation is not fixed by the 1.0.1 documentation
-  patch. There is no automatic inheritance or ACL widening. A pre-created directory must already be permitted
+  protected DACL that a restricted token cannot use. This limitation remains in 1.0.2 (S1).
+  There is no automatic inheritance or ACL widening. A pre-created directory must already be permitted
   by the host and suitable for sensitive data; neither pre-creation nor `.gitignore` proves privacy. A parent
   write probe in `--doctor` does not test a nonexistent child's later access or any other user's permissions.
 - `session_id` separates conversations; it is not authentication. Hosts that serve
   mutually untrusted users must give each trust domain its own `soulrun_cache_dir`
-  (or agent folder) and enforce access themselves.
+  (or agent folder) and enforce access themselves. With `SOULRUN_MANAGED_CACHE_PARENT`, allocate
+  a private parent per trust domain. The digest separates engine builds, not people.
 - On the command line SoulRun reads the user's words from a file or standard input,
   not from a message argument in the process list. A user's shell command that creates
   that file or supplies input can still retain the words in history; avoid embedding secrets there.
   The same file-based transport holds for a human's answer given through
-  `soulrun(cmd="gate-answer", answer=...)`: it reaches the engine tool in a file
-  only the user can read, removed when the command is done. The examples read the
-  user's words from a file or standard input too. Once a command-line turn has its run, the file holding the
-  user's words is moved into that run's folder (`_soulrun/message.<n>.txt`, under the run data's `.gitignore`)
-  and goes with the run; `--keep-message-file` leaves it where it was. On a command line SoulRun also prints,
+  `soulrun(cmd="gate-answer", answer=...)`: the tool receives the temporary file's path, not the answer
+  in its arguments. Use an access-controlled temporary directory. Cleanup is best effort; interruption
+  or a failed deletion can leave the answer on disk. Check locally for residual files. The examples read the
+  user's words from a file or standard input too. Once a command-line turn has its run, SoulRun tries to move
+  the input file into `_soulrun/message.<n>.txt` under that run; check the original path if the move fails.
+  The file can remain there or be restored there. With `--keep-message-file` or no run, it stays in place.
+  Use standard input or a private file for sensitive text. On a command line SoulRun also prints,
   after engine replies, the text of the blocks meant for the human, for the model to show: the run's own public
   text, which a host program would show the human anyway.
 - In an agent folder, `aiap/aiap_list.py` and `aisp/aisp_list.py` (registry scripts)
@@ -130,10 +135,18 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 - Ignore local environment variants, provider profiles, private keys, raw logs and build outputs. Keep the
   sanitized `.env.example` and legitimate public JSON examples reviewable. Ignore rules do not remove tracked
   files, clean history, encrypt records or provide access control; review actual public inputs and built packages.
-- Local `.ssh` and `.aws` authentication directories are ignored and refused in distribution archives even
-  when their content looks harmless. Ordinary `examples/ssh`, `examples/aws` and `.ssh.example`/`.aws.example`
-  remain reviewable. E-mail-shaped content is not exempt merely because its suffix resembles a file extension;
-  only the explicit project/neutral address allow-list applies.
+- Local authentication stores such as `.ssh`, `.aws`, `.docker`, the gcloud/gh directories under `.config`,
+  and `.npmrc` are ignored and refused in distribution archives. Public examples with distinct names remain
+  reviewable. Only the explicit project/neutral email allow-list applies; diagnostics do not print the matched
+  credentials, personal paths or unapproved email addresses.
+- Keep raw JUnit XML, session exports and databases in a private directory outside the checkout. The ignore rules
+  cover common report names, rotated logs, SQLite sidecars, `.private-evidence/` and SoulRun's temporary
+  `soulrun-answer-*.txt` files and `soulrun-message-*/` folders. Arbitrary names are not covered. Source and
+  distribution checks reject JUnit reports and SQLite databases by content; public fixtures must be synthetic.
+- Before staging, check both `git status --short` and `git ls-files -ci --exclude-per-directory=.gitignore`.
+  The second command should print nothing. Review any hits privately. CI checks out with read-only repository
+  permissions and does not persist checkout credentials. For local checks, `SOULRUN_PRIVACY_WORDS` accepts
+  comma-separated private markers such as a build machine's name. Do not put the values in a committed file.
 - Do not put credentials in command arguments, issue reports, screenshots or test fixtures. Use synthetic
   values in public regressions and keep raw evidence private. A file being consumed, moved or deleted is not
   evidence of secure erasure. Provider/host logs and program tools have their own retention and network policies.
@@ -180,6 +193,8 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 
 - SoulRun 不打开任何网络连接，也不调用模型。离开这台机器的，是宿主送出去的东西：`ctx.text` 和用户的话按宿主所用模型服务商的
   政策送到服务商那里。应最小化提交的数据，并审查服务商的保留、审批、sandbox 与网络设置。
+  宿主绑定的搜索传输或外部程序工具本身可能发送数据。另行核对实际目的地、获准的输入和日志留存策略。
+  声明支持某项能力不等于获得使用许可。
 - `soulrun_cache_dir` 里的运行数据就是对话本身：用户的消息、模型的报告、门的问题和回答。`.soulrun/entries/<N>.txt` 保存命令行
   打印过的那一轮的全文。SoulRun 不加密其中任何内容。应限制文件系统权限，不把这个目录放在共享或同步的位置，并在数据分级要求时
   使用加密存储。
@@ -188,16 +203,18 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   放运行的目录（不论是调用方指定的还是默认的）必须是新的、空的（`.gitignore`、引擎自己的运行和系统文件不算），或者 SoulRun 本来就在
   里面放运行的，而且不能放着引擎程序；别的目录一律拒绝，运行数据不会混进别的文件中间。在 Linux、macOS 上，SoulRun 新建的运行目录只有
   自己能读（700）；别的用户能打开时 `soulrun --doctor` 会提醒。
-- Windows保持相同的`0o700`创建策略。Python3.11.10 / 3.12.4及以后次版本可能应用受限令牌无法使用的受保护DACL；1.0.1文档补丁
-  没有修复这项限制，不自动继承或放宽ACL。预建目录必须本来就被宿主允许且适合敏感数据；预建和`.gitignore`均不证明私有。
+- Windows 保持 `0o700` 创建策略。Python 3.11.10 / 3.12.4 及以后次版本可能应用受限令牌无法使用的受保护 DACL。
+  1.0.2 仍有此限制（S1），不自动继承或放宽 ACL。预建目录必须本来就被宿主允许且适合敏感数据；预建和 `.gitignore` 均不证明私有。
   `--doctor`父目录写入探针不验证尚不存在的子目录后续访问能力，也不验证其他用户的权限。
 - `session_id` 只用来区分对话，不是身份认证。服务互不信任用户的宿主，必须给每个信任域单独的 `soulrun_cache_dir`（或代理目录），
-  并自行做访问控制。
+  并自行做访问控制。使用 `SOULRUN_MANAGED_CACHE_PARENT` 时，为每个信任域单独准备受限父目录。摘要区分构建，不区分用户。
 - 在命令行上，SoulRun 从文件或标准输入读用户的话，不把消息放进进程参数；但用户为创建文件或提供输入写的 shell 命令仍可能留下历史，
   不要把秘密嵌进去。经
-  `soulrun(cmd="gate-answer", answer=...)` 交的人的回答也一样：放在只有自己能读的文件里交给引擎工具，用完就删。两个示例也从文件或
-  标准输入读用户的话。命令行上的一轮有了运行以后，装着用户的话的文件会被挪进那一场的运行目录（`_soulrun/message.<n>.txt`，在运行数据
-  的 `.gitignore` 之内），跟着运行一起删；加 `--keep-message-file` 就留在原处。在命令行上，SoulRun 还会在引擎回复后面打印要给人看的块的
+  `soulrun(cmd="gate-answer", answer=...)` 交的回答也一样：工具参数里仅有临时文件路径，不含答复正文。
+  请限制临时目录访问权限。清理只是尽力而为；中断或删除失败可能留下原文，请在本机核查残留。两个示例也从文件或
+  标准输入读用户的话。命令行上的一轮有了运行以后，SoulRun 尝试把输入文件移到该场的 `_soulrun/message.<n>.txt`；
+  迁移失败时核对原路径，文件可能留在原处或被放回。加 `--keep-message-file` 或没有运行时留在原处。
+  敏感文字应使用标准输入或私有文件。在命令行上，SoulRun 还会在引擎回复后面打印要给人看的块的
   正文，由模型展示给人：这是运行自己的公开内容，有宿主程序时宿主同样会展示给人。
 - 代理目录里的 `aiap/aiap_list.py`、`aisp/aisp_list.py`（登记脚本）会被引擎在每场运行里用运行 SoulRun 的解释器执行，并改写旁边的
   JSON 名单：那里只放你信得过的脚本（`soulrun --doctor` 会列出来）。带登记脚本的程序目录只能经它的代理目录用，点名这个目录绕不过脚本。
@@ -229,8 +246,14 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 
 - 忽略本机环境变体、服务商配置、私钥、原始日志和构建输出；保留脱敏 `.env.example` 和合法公开 JSON 示例可审。
   ignore 不移除已跟踪文件、不清历史、不加密、不提供访问控制；仍须审查实际公开输入和构建包。
-- 本机`.ssh`和`.aws`认证目录即使内容看似中性，也忽略并拒绝打入发行归档；普通`examples/ssh`、`examples/aws`与`.ssh.example`/`.aws.example`
-  仍可审。邮箱形状的内容不能仅凭后缀像文件扩展名就豁免，只保留明确的项目/中性邮箱允许名单。
+- 忽略并拒绝把本机 `.ssh`、`.aws`、`.docker`、`.config` 下的 gcloud/gh 目录和 `.npmrc` 等认证材料打入发行归档。
+  使用不同名称的公开示例仍可审。只保留明确的项目和中性邮箱允许名单；诊断不回显匹配的凭据、个人路径或未授权邮箱。
+- 原始 JUnit XML、会话导出和数据库应写到仓外私有目录。忽略规则覆盖常见报告名、轮转日志、SQLite 伴随文件、
+  `.private-evidence/` 和 SoulRun 临时生成的 `soulrun-answer-*.txt`、`soulrun-message-*/`，不能识别任意命名的文件。
+  源码和发行包检查均按内容拒绝 JUnit 报告和 SQLite 数据库。公开测试只用合成夹具。
+- 暂存前核对 `git status --short` 和 `git ls-files -ci --exclude-per-directory=.gitignore`。后者应无输出；
+  如有命中，在本机私下核对。CI 仅读取仓库，不保留检出凭据。本地检查可通过 `SOULRUN_PRIVACY_WORDS` 提供
+  构建机名等私有标记，多个值用逗号分隔，不把实际值写入提交文件。
 - 不把凭据放进命令参数、Issue、截图或测试夹具。公开回归用合成值，原证据私有保留。文件被消费、移动或删除不证明安全擦除。
   服务商、宿主日志和业务工具有各自的留存与联网政策。
 - `human_turn` 与宿主能力由受信调用者如实声明，不是独立认证的身份。报告或可写证明文件本身不能证明原 child 身份，
@@ -240,4 +263,4 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.1. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. www.soulrun.dev

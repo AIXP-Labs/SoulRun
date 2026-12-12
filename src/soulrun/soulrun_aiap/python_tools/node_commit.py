@@ -147,7 +147,7 @@ def _main(argv=None) -> int:
                                   interpretation=bool(args.interpret_human_reply), payload_text=text)
     try:
         version_store=engine_core.RunStore(args.cache_dir)
-        if version_store.exists():engine_core.program_guard.assert_run_version(version_store.read_index())
+        if version_store.exists():engine_core.program_guard.assert_run_version(version_store.read_index(), writable=True)
         fence = stop_state.stop_fence(args.cache_dir)   # alpha.104 (doc 256 E3)
         if fence is not None:
             raise engine_core.EngineError("RUN_STOPPED_BY_HUMAN", fence["message"], field="cache_dir",

@@ -17,22 +17,42 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic_ns
 from types import ModuleType
+from threading import Lock
+from weakref import WeakValueDictionary
 from typing import Any, Literal, Mapping
 
 import functools
 
 from . import _engine, _select
-from ._api import PathArg
+from ._aisp_host import AispUserMessage, aisp_user_message, serve_with_module_inputs
+from ._api import Ctx, PathArg
 from .errors import UsageError
+from ._host_confirmation import OrderedTimedConfirmationSession, TimedConfirmationSession
+from ._host_map import bind_bounded_map
+from ._host_join import (
+    bind_independent_convergence, bind_serial_convergence, claim_independent_convergence,
+    convergence_recovery_commitment, recover_claimed_convergence,
+)
+from ._host_join_observation import (
+    ClaimedConvergenceRecoveryObservation, ConvergenceRecoveryChildObservation, observe_claimed_convergence_recovery,
+)
+from ._host_state_get import bind_state_get
+from ._host_search import GuardedSearch
 
 __all__ = ["engine", "expand_refs", "observe", "finalize", "after_turn", "stop", "open_question", "mark_question_delivered",
            "interrupted_runs", "mark_interrupted", "resume_prompt", "open_restart_question", "resume_interrupted_enabled",
            "RecoveryRequest", "RECOVERY_PHASES", "runner_recovery", "cache_root", "latest_run", "soulrun_cache_dir",
            "program_root", "system_prompt", "program_view", "execution_report", "project_slim_policy",
+           "AispUserMessage", "aisp_user_message", "serve_with_module_inputs",
            "dispatches_nodes", "observe_agent_start", "observe_agent_return", "observe_agent_task_event",
            "observe_resume_failure", "resumed_agent_start", "parent_policy_ref", "observe_tool_request",
-           "observe_tool_result", "resolve_tool_parent"]
+           "observe_tool_result", "resolve_tool_parent", "bind_timed_confirmation",
+           "bind_guarded_confirmation", "read_confirmation_failure_report", "bind_bounded_map", "bind_serial_convergence", "bind_independent_convergence", "claim_independent_convergence", "bind_state_get",
+           "ClaimedConvergenceRecoveryObservation", "ConvergenceRecoveryChildObservation",
+           "convergence_recovery_commitment",
+           "recover_claimed_convergence", "observe_claimed_convergence_recovery", "bind_guarded_search"]
 
 
 def project_slim_policy(system_prompt: str, *, cache_dir: PathArg, entry_mode: str | None) -> dict[str, str] | None:
@@ -67,6 +87,135 @@ def engine(name: str) -> ModuleType:
     without ``sys.path`` handling of their own.
     """
     return _engine.load(name)
+
+
+@_engine_errors
+def read_confirmation_failure_report(cache_dir: PathArg, question_id: str) -> dict | None:
+    """Read a local terminal confirmation report from an authorized cache path.
+
+    This projection checks the original failure and its route evidence. It
+    grants no execution or approval and does not serve a node.
+    """
+    return engine("lib.engine_core").read_confirmation_failure_report(cache_dir, question_id)
+
+
+_TIMED_SESSION_LOCK = Lock()
+_TIMED_SESSIONS: WeakValueDictionary[Path, TimedConfirmationSession] = WeakValueDictionary()
+
+
+@_engine_errors
+def bind_timed_confirmation(
+    ctx: Ctx, *, clock_ns=None, bindings=None, timer_factory=None, ordered_ingress=False, native_input=False
+) -> TimedConfirmationSession:
+    """Bind a trusted host to a fresh SDK run that it will render and serve.
+
+    Keep the session in the host, and use it to serve and commit. Call
+    mark_confirmation_ready only when the exact native gate can receive a
+    human answer. Forward that answer with the same question id. Close the
+    session when the host ends its wait. Clock and timer overrides are local
+    SDK integrations, never fields in a model or remote requests. Enable ordered
+    ingress only when the trusted local Host invokes this owner on valid arrival.
+    Enable native_input for the independent AISOP input and select controls.
+    Route drafts to the application and pass only final submissions to submit_input.
+    """
+    if type(ordered_ingress) is not bool or type(native_input) is not bool:
+        raise TypeError("ordered_ingress and native_input must be boolean")
+    if type(ctx) is not Ctx or ctx.kind != "program" or not ctx.cache_dir:
+        raise UsageError("CONFIRM_HOST_CONTEXT_REQUIRED", "Expected a fresh SDK program context", field="ctx")
+    cache = Path(ctx.cache_dir).resolve(strict=True)
+    core = engine("lib.engine_core")
+    store = engine("lib.run_store").RunStore(cache)
+    with _TIMED_SESSION_LOCK, store.lock():
+        if cache in _TIMED_SESSIONS:
+            raise UsageError("CONFIRM_HOST_ALREADY_BOUND", "A host already owns this run", field="ctx")
+        index = store.read_index()
+        route = index["nodes"].get(core.NODE_MATCH)
+        if (index["run_state"] != "RUNNING" or index["current"] != {"name": core.NODE_MATCH, "visit": 1}
+                or route is None or route.get("serves")):
+            raise UsageError("CONFIRM_FRESH_RUN_REQUIRED", "Bind before serving the initial router", field="ctx")
+        session_type = OrderedTimedConfirmationSession if ordered_ingress else TimedConfirmationSession
+        owner = session_type(cache, core, clock_ns=clock_ns, bindings=bindings,
+                             timer_factory=timer_factory, translate=_engine.translated)
+        owner._clock.native_input = native_input
+        _TIMED_SESSIONS[cache] = owner
+    return owner
+
+
+@_engine_errors
+def bind_guarded_confirmation(ctx: Ctx, *, entry_path: PathArg, clock_ns=None) -> TimedConfirmationSession:
+    """Own one T3 program's guarded confirmation before its initial route.
+
+    Choose the entry through a private, qualified host route. The host owns the
+    exact menu, the digest of the prepared plan, its validity interval, and
+    original human input. Register the menu through authorize_current and
+    display the resulting native public_prompt as the approval surface. Keep the
+    accompanying executor commentary out of that surface. Forward the answer
+    through the returned session only. Keep these doors outside
+    model tools and remote request handlers. Separately approve any operation.
+    """
+    if type(ctx) is not Ctx or ctx.kind != "program" or not ctx.cache_dir:
+        raise UsageError("CONFIRM_HOST_CONTEXT_REQUIRED", "Expected a fresh SDK program context", field="ctx")
+    requested_entry = Path(entry_path).resolve(strict=True)
+    cache = Path(ctx.cache_dir).resolve(strict=True)
+    core = engine("lib.engine_core")
+    native = engine("lib.confirmation_guard")
+    clock = monotonic_ns if clock_ns is None else clock_ns
+    if not callable(clock):
+        raise TypeError("clock_ns must be callable")
+    store = core.RunStore(cache)
+    with _TIMED_SESSION_LOCK, store.lock():
+        if cache in _TIMED_SESSIONS:
+            raise UsageError("CONFIRM_HOST_ALREADY_BOUND", "A host already owns this run", field="ctx")
+        index = store.read_index()
+        route = index["nodes"].get(core.NODE_MATCH)
+        stored = core._read_run_input(store)
+        if (index["run_state"] != "RUNNING" or index["current"] != {"name": core.NODE_MATCH, "visit": 1}
+                or route is None or route.get("serves") or stored.get("routed")):
+            raise UsageError("CONFIRM_FRESH_RUN_REQUIRED", "Bind before serving the initial router", field="ctx")
+        offered = [candidate for candidate in stored["snapshot"]
+                   if (Path(candidate["dir"]) / candidate["entry_file"]).resolve() == requested_entry]
+        pin = (stored.get("program_bindings") or {}).get(str(requested_entry))
+        if stored.get("program_binding_policy") != 1 or not pin or len(offered) != 1:
+            raise UsageError("CONFIRM_PACKAGE_NOT_OFFERED", "Expected one immutable registry entry", field="entry_path")
+        program = core._load_bound_program(stored, offered[0])
+        if core._check_confirmation_guard(native.declaration, program) is None:
+            raise UsageError("CONFIRM_GUARD_NOT_DECLARED", "The selected program has no guarded confirmation",
+                             field="entry_path")
+        binding = core._check_confirmation_guard(
+            native.HostBinding, cache, index["trace_id"], program, pin, stored["user_message"], clock)
+        owner = TimedConfirmationSession(cache, core, clock_ns=clock, translate=_engine.translated,
+                                         guard=binding)
+        _TIMED_SESSIONS[cache] = owner
+    return owner
+
+
+def bind_guarded_search(
+    ctx: Ctx, *, entry_path: PathArg, search_node: str, provider: str, endpoint: str | None,
+    search_file: str | None = None, send=None, clock_ns=None,
+) -> GuardedSearch:
+    """Bind one local transport to an opted-in T3 package before its initial route.
+
+    Keep the returned adapter private. The host supplies the actual destination
+    and a transport that sends exactly the supplied fields. Missing capability
+    leaves the search unavailable. Use `confirmation` to drive the engine, and
+    route the original native answer through the adapter's `answer_gate`.
+    The E4 `search_file` mode binds one file-based module in the same package.
+    Its confirmation and search must run in the same open invocation and the
+    accepted `approved_search` output must preserve the query and endpoint.
+    """
+    if not isinstance(search_node, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", search_node):
+        raise UsageError("SEARCH_NODE_REQUIRED", "Expected a bare search node name.", field="search_node")
+    if search_file is not None and (
+        type(search_file) is not str or not re.fullmatch(r"[A-Za-z0-9_-]+\.aisop\.json", search_file)
+    ):
+        raise UsageError("SEARCH_FILE_REQUIRED", "Expected one local AISOP module file name.", field="search_file")
+    if not isinstance(provider, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", provider):
+        raise UsageError("SEARCH_PROVIDER_REQUIRED", "Expected a fixed transport provider.", field="provider")
+    if send is not None and not callable(send):
+        raise TypeError("send must be a trusted transport callback")
+    owner = bind_guarded_confirmation(ctx, entry_path=entry_path, clock_ns=clock_ns)
+    return GuardedSearch(owner, search_node=search_node, search_file=search_file,
+                         provider=provider, endpoint=endpoint, send=send)
 
 
 def _cache_dir(soulrun_cache_dir: PathArg | None = None, agent_dir: PathArg | None = None) -> Path:

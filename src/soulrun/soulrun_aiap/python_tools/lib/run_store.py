@@ -294,15 +294,12 @@ def _preimage(path):
 @contextmanager
 def lifecycle_lock(cache_dir):
     store=RunStore(cache_dir)
-    if store.index_path.exists():
-        from . import program_guard
-        # Control-plane metadata also serves legacy host records, not business commits.
-        program_guard.assert_run_version(strict_loads(read_text(store.index_path)))
     if _write_guard(store.cache_dir/'_host_lifecycle.json') is not None:
+        store._assert_write_owner()
         yield
     else:
-        store.cache_dir.mkdir(parents=True,exist_ok=True)
-        with FileLock(store.cache_dir/store.LOCK):yield
+        with store.lock():
+            yield
 
 
 def _replacement_receipt(lock, path, errors, attempts, actual):
@@ -406,6 +403,27 @@ def seal_process_output(cache_dir: Path, data: bytes) -> str:
     return relative
 
 
+class _RunWriteLock(FileLock):
+    def __init__(self, store, timeout):
+        self.store = store
+        if timeout == 0:
+            super().__init__(store.cache_dir / store.LOCK, timeout=0, stale_after=float('inf'))
+        else:
+            super().__init__(store.cache_dir / store.LOCK, timeout=timeout)
+
+    def acquire(self):
+        self.store._assert_write_owner()
+        if self.timeout != 0:
+            self.store.cache_dir.mkdir(parents=True, exist_ok=True)
+        super().acquire()
+        try:
+            self.store._assert_write_owner()
+        except BaseException:
+            self.release()
+            raise
+        return self
+
+
 class RunStore:
     INDEX = "_index.json"
     LOCK = "_index.lock"
@@ -471,12 +489,17 @@ class RunStore:
         return self.cache_dir / self.EVIDENCE
 
     # -- lock / schema -------------------------------------------------------
-    def lock(self, timeout: float = 30.0) -> FileLock:
+    def _assert_write_owner(self):
         if self.exists():
             from . import program_guard
-            program_guard.assert_run_version(self.read_index())
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        return FileLock(self.cache_dir / self.LOCK, timeout=timeout)
+            program_guard.assert_run_version(self.read_index(), writable=True)
+
+    def lock(self, timeout: float = 30.0) -> FileLock:
+        return _RunWriteLock(self, timeout)
+
+    def inspection_lock(self) -> FileLock:
+        """Synchronize with a live run without creating its directory or reclaiming a lock."""
+        return FileLock(self.cache_dir / self.LOCK, timeout=0, stale_after=float("inf"))
 
     @property
     def index_schema(self) -> dict:
@@ -526,6 +549,12 @@ class RunStore:
         errors = self.validate_index(index)
         if errors:
             raise RunStoreError("INDEX_SCHEMA_INVALID", f"{errors[0]['field']}: {errors[0]['message']}")
+        if self.exists():
+            from . import program_guard
+            previous = self.read_index()
+            program_guard.assert_run_version(previous, writable=True)
+            if previous.get('engine_build_sha256') != index.get('engine_build_sha256'):
+                raise RunStoreError('RUN_ENGINE_BUILD_IMMUTABLE', 'The recorded engine build identity cannot change.')
         return atomic_write_bytes(self.index_path, dumps(index).encode("utf-8"))
 
     # -- caches --------------------------------------------------------------

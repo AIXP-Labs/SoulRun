@@ -38,11 +38,11 @@ SCREEN_ASSERTION = "SCREEN=EVERY_BLOCK_UNDER_SOULRUN_FOR_THE_HUMAN_PRINTED_IN_FU
 PAGE_BYTES = 24_000                     # one page of soulrun --expand, as soulrun --report pages
 
 
-def mark(cache_dir) -> bool:
+def mark(cache_dir, *, expected_turn: dict | None = None) -> bool:
     """This turn's text was printed by SoulRun's command line: the model is the host. False when the turn has no record
     (not handed the slim program)."""
-    given = _records.read_delivered(cache_dir)
-    return given is not None and _records.write_delivered(cache_dir, given | {SCREEN})
+    with _records.delivery_update(cache_dir, expected_turn=expected_turn) as (given, update):
+        return given is not None and update(given | {SCREEN})
 
 
 def refs_in(reply) -> list[str]:
@@ -100,43 +100,42 @@ def not_printed(refs: list[str], cache_dir) -> str:
             f"\"{cache_dir}\" - then print what it prints.\n")
 
 
-def human_part(cache_dir, reply, *, room: int | None = None) -> str | None:
+def human_part(cache_dir, reply, *, room: int | None = None, expected_turn: dict | None = None) -> str | None:
     """The text of the blocks waiting from earlier replies and of those this reply names, in order, that this turn has
     not shown yet - or None: the turn was not printed by SoulRun's command line, or there is nothing to show. What does
     not fit in ``room`` (UTF-8 bytes) waits for a later reply, named in one line."""
-    given = _records.read_delivered(cache_dir)
-    if given is None or SCREEN not in given:
-        return None
-    waiting = _waiting(given)
-    refs = refs_in(reply)
-    for key in ('previous_dispatch_publication', 'dispatch'):
-        dispatch = reply.get(key) if isinstance(reply, dict) else None
-        returned = dispatch.get('public_refs') if isinstance(dispatch, dict) else None
-        if isinstance(returned, list):
-            from . import _engine
-            store = _engine.load('lib.run_store').RunStore(cache_dir)
-            allowed = _engine.load('lib.dispatch_publication').canonical_refs(store, returned)
-            # These dispatches belong to this run; explicit historical --expand remains unchanged.
-            refs = [ref for ref in refs if ref not in returned or ref in allowed]
-    queue: list[tuple[str, str]] = []
-    for ref in [*waiting, *refs]:
-        body = block_text(ref, cache_dir) if SHOWN + ref not in given else None
-        # a node served again names a new copy of the same block (the file name carries a fingerprint): shown once
-        if body is not None and _seen(body) not in given and all(_seen(body) != _seen(b) for _, b in queue):
-            queue.append((ref, body))
-    if not queue:
-        return None
-    fit = len(queue)
-    while fit and room is not None and len(render(queue[:fit]).encode("utf-8")) > room:
-        fit -= 1
-    printed, later = queue[:fit], queue[fit:]
-    text = render(printed) if printed else ""
-    if later:            # one short line, always: the engine's cap leaves this much under the command line's own
-        text += not_printed([ref for ref, _ in later], cache_dir)
-    kept = {piece for piece in given if not piece.startswith(WAITING)}
-    _records.write_delivered(cache_dir, kept | _shown(printed)
-                             | {f"{WAITING}{i:04d}:{ref}" for i, (ref, _) in enumerate(later)})
-    return text or None
+    with _records.delivery_update(cache_dir, expected_turn=expected_turn) as (given, update):
+        if given is None or SCREEN not in given:
+            return None
+        waiting = _waiting(given)
+        refs = refs_in(reply)
+        for key in ('previous_dispatch_publication', 'dispatch'):
+            dispatch = reply.get(key) if isinstance(reply, dict) else None
+            returned = dispatch.get('public_refs') if isinstance(dispatch, dict) else None
+            if isinstance(returned, list):
+                from . import _engine
+                store = _engine.load('lib.run_store').RunStore(cache_dir)
+                allowed = _engine.load('lib.dispatch_publication').canonical_refs(store, returned)
+                # These dispatches belong to this run; explicit historical --expand remains unchanged.
+                refs = [ref for ref in refs if ref not in returned or ref in allowed]
+        queue: list[tuple[str, str]] = []
+        for ref in [*waiting, *refs]:
+            body = block_text(ref, cache_dir) if SHOWN + ref not in given else None
+            # a node served again names a new copy of the same block (the file name carries a fingerprint): shown once
+            if body is not None and _seen(body) not in given and all(_seen(body) != _seen(b) for _, b in queue):
+                queue.append((ref, body))
+        if not queue:
+            return None
+        fit = len(queue)
+        while fit and room is not None and len(render(queue[:fit]).encode("utf-8")) > room:
+            fit -= 1
+        printed, later = queue[:fit], queue[fit:]
+        text = render(printed) if printed else ""
+        if later:            # one short line, always: the engine's cap leaves this much under the command line's own
+            text += not_printed([ref for ref, _ in later], cache_dir)
+        kept = {piece for piece in given if not piece.startswith(WAITING)}
+        update(kept | _shown(printed) | {f"{WAITING}{i:04d}:{ref}" for i, (ref, _) in enumerate(later)})
+        return text or None
 
 
 def _waiting(given: set[str]) -> list[str]:
@@ -172,9 +171,10 @@ def expand(refs: list[str], cache_dir, *, offset: int = 0) -> str:
     while end - offset > 1 and len(text[offset:end].encode("utf-8")) > PAGE_BYTES:
         end = offset + max(1, (end - offset) * PAGE_BYTES // len(text[offset:end].encode("utf-8")))
     page = text[offset:end]
-    given = _records.read_delivered(cache_dir)
-    if end >= len(text) and given is not None and SCREEN in given:
-        _records.write_delivered(cache_dir, given | _shown(texts))
+    if end >= len(text):
+        with _records.delivery_update(cache_dir) as (given, update):
+            if given is not None and SCREEN in given:
+                update(given | _shown(texts))
     if end < len(text):
         page += f"\n[more: run the same command with --offset {end}]\n"
     return page

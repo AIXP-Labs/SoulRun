@@ -117,16 +117,19 @@ def test_the_command_line_prints_the_reply_whole_then_the_part(soulrun, agent, s
 
 def test_a_sub_agents_command_gets_nothing_added(soulrun, monkeypatch, capsysbinary):
     """What the main conversation was given must not be marked as given by a sub-agent's call."""
-    from soulrun import _cmd, _slim
+    from soulrun import _cmd, _records, _slim
     reply = b'{"reply_file": "r", "node": {"name": "cast", "kind": "business"}}'
     monkeypatch.setattr(_cmd.subprocess, "run", lambda line, **kw: subprocess.CompletedProcess(line, 0, reply))
+    turn = {"trace_id": "trace", "turn_id": "1", "host_turn_id": "host", "turn": 1}
+    monkeypatch.setattr(_records, "delivery_turn", lambda cache_dir: turn)
     asked = []
-    monkeypatch.setattr(_slim, "node_part", lambda cache_dir, _reply, room=None: asked.append(cache_dir) or "PART\n")
+    monkeypatch.setattr(_slim, "node_part",
+                        lambda cache_dir, _reply, **kw: asked.append((cache_dir, kw["expected_turn"])) or "PART\n")
     assert _cmd.passthrough("next-node", ["--cache-dir", "runs/1", "--agent-ticket", "T"]) == 0
     assert _cmd.passthrough("next-node", ["--agent-ticket=T", "--cache-dir", "runs/1"]) == 0
     assert asked == [] and capsysbinary.readouterr().out == b""             # the tool printed for itself
     assert _cmd.passthrough("next-node", ["--cache-dir", "runs/1"]) == 0
-    assert asked == ["runs/1"] and capsysbinary.readouterr().out == reply + b"\nPART\n"
+    assert asked == [("runs/1", turn)] and capsysbinary.readouterr().out == reply + b"\nPART\n"
 
 
 def test_a_part_that_would_pass_the_cap_is_named_not_printed(soulrun, agent):
@@ -147,11 +150,13 @@ def test_a_part_that_would_pass_the_cap_is_named_not_printed(soulrun, agent):
 
 
 def test_the_command_line_counts_the_reply_against_the_cap(soulrun, monkeypatch, capsysbinary):
-    from soulrun import _cmd, _render, _slim
+    from soulrun import _cmd, _records, _render, _slim
     reply = b'{"reply_file": "r", "node": {"name": "cast", "kind": "business"}}'
     monkeypatch.setattr(_cmd.subprocess, "run", lambda line, **kw: subprocess.CompletedProcess(line, 0, reply))
+    turn = {"trace_id": "trace", "turn_id": "1", "host_turn_id": "host", "turn": 1}
+    monkeypatch.setattr(_records, "delivery_turn", lambda cache_dir: turn)
     rooms = []
-    monkeypatch.setattr(_slim, "node_part", lambda cache_dir, _reply, room=None: rooms.append(room) or "PART\n")
+    monkeypatch.setattr(_slim, "node_part", lambda cache_dir, _reply, **kw: rooms.append(kw["room"]) or "PART\n")
     monkeypatch.setattr(_render, "print_cap", lambda: 1000)
     assert _cmd.passthrough("next-node", ["--cache-dir", "runs/1"]) == 0
     assert rooms == [1000 - len(reply) - 1] and capsysbinary.readouterr().out == reply + b"\nPART\n"
@@ -180,7 +185,7 @@ def test_a_reply_that_cannot_be_printed_is_noted_not_a_traceback(soulrun, agent,
     ctx = soulrun(user_message=QUESTION, session_id="n-pipe", **HOST)
     reply = b'{"status": "COMMITTED", "node": {"name": "cast", "kind": "business"}}'
     monkeypatch.setattr(_cmd.subprocess, "run", lambda line, **kw: subprocess.CompletedProcess(line, 0, reply))
-    monkeypatch.setattr(_slim, "node_part", lambda cache_dir, _reply, room=None: "PART\n")
+    monkeypatch.setattr(_slim, "node_part", lambda *_a, **_kw: "PART\n")
     monkeypatch.setattr(sys, "stdout", _ClosedPipe())
     assert _cmd.passthrough("node-commit", ["--cache-dir", ctx.cache_dir]) == _cmd.REPLY_NOT_PRINTED
     err = capsys.readouterr().err
@@ -373,3 +378,248 @@ def test_a_turns_file_without_the_runs_trace_is_kept_counting_unless_the_run_is_
     assert new["turn"] == 1
     other = _records.count_turn(tmp_path, "7", turn_id="7", host_turn_id="c", trace_id="t-7-3", entry_mode="recovery")
     assert other["turn"] == 1                         # another run's trace on file: not this run's count
+
+
+@pytest.mark.parametrize("ownership", ["foreign", "unbound", "terminal"])
+@pytest.mark.parametrize("room", [0, 1])
+def test_failed_passthrough_output_keeps_inactive_or_other_build_unchanged(soulrun, agent, monkeypatch, capsys,
+                                                                        ownership, room):
+    from soulrun import _cmd, _slim, host
+
+    session = "pipe-build-ownership"
+    ctx = soulrun(user_message=QUESTION, session_id=session, **HOST)
+    cache = Path(ctx.cache_dir)
+    index_file = cache / "_index.json"
+    if ownership == "terminal":
+        host.mark_interrupted(cache, reason="Test terminal fixture.")
+        soulrun(user_message="cancel", session_id=session, **HOST)
+        assert json.loads(index_file.read_bytes())["run_state"] == "ABANDONED"
+    else:
+        index = json.loads(index_file.read_bytes())
+        if ownership == "foreign":
+            index["engine_build_sha256"] = "0" * 64
+        else:
+            del index["engine_build_sha256"]
+        index_file.write_text(json.dumps(index), encoding="utf-8")
+    cache_root = Path(ctx.places["soulrun_cache_dir"])
+    before = {path: path.read_bytes() if path.is_file() else None for path in cache_root.rglob("*")}
+    reply = b'{"status":"ERROR","errors":[{"code":"RUN_ENGINE_BUILD_MISMATCH"}]}'
+    monkeypatch.setattr(_cmd.subprocess, "run", lambda line, **kw: subprocess.CompletedProcess(line, 2, reply))
+    monkeypatch.setattr(_slim, "node_part", lambda *a, **kw: "PART\n")
+    monkeypatch.setattr(sys, "stdout", _ClosedPipe(room))
+    assert _cmd.passthrough("next-node", [f"--cache-dir={cache}"]) == _cmd.REPLY_NOT_PRINTED
+    assert "SOULRUN_REPLY_NOT_PRINTED" in capsys.readouterr().err
+    assert {path: path.read_bytes() if path.is_file() else None for path in cache_root.rglob("*")} == before
+
+
+@pytest.mark.parametrize("forwarded", [
+    ["--cache-dir", "runs/1", "--cache-dir=runs/2"],
+    ["--cache-dir=runs/1", "--cache-di=runs/2"],
+    ["--cache-di", "runs/1"],
+])
+def test_ambiguous_cache_flags_are_left_to_the_native_parser(forwarded):
+    from soulrun import _cmd
+
+    assert _cmd._cache_dir_in(forwarded) is None
+
+
+@pytest.mark.parametrize("ownership", ["foreign", "unbound", "corrupt", "missing"])
+def test_historical_delivery_can_render_without_changing_other_runs(soulrun, agent, ownership):
+    from soulrun import _records, _screen, _slim
+
+    ctx = soulrun(user_message=QUESTION, session_id="historic-delivery-ownership", **HOST)
+    cache = Path(ctx.cache_dir)
+    served = take_node(soulrun, ctx)
+    ref = served["public_plan_ref"]
+    assert _screen.mark(cache)
+    index_path = cache / "_index.json"
+    index = json.loads(index_path.read_bytes())
+    if ownership == "foreign":
+        index["engine_build_sha256"] = "0" * 64
+    elif ownership == "unbound":
+        del index["engine_build_sha256"]
+    if ownership == "corrupt":
+        index_path.write_bytes(b"{broken")
+    elif ownership == "missing":
+        index_path.unlink()
+    else:
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+    delivered = _records.delivered_path(cache)
+    before = delivered.read_bytes()
+
+    assert "Engine.final-answer" in _slim.part_for(["Engine.final-answer"], cache)
+    assert "SOULRUN FOR THE HUMAN" in _screen.expand([ref], cache)
+    _records.clear_delivered(cache)
+    assert delivered.read_bytes() == before
+
+
+@pytest.mark.parametrize("ownership", ["own", "foreign", "terminal"])
+def test_passthrough_uses_current_build_for_queued_delivery_records(soulrun, agent, monkeypatch,
+                                                               capsys, ownership):
+    from soulrun import _cmd, _records, _screen, host
+
+    session = "queued-delivery-ownership"
+    ctx = soulrun(user_message=QUESTION, session_id=session, **HOST)
+    cache = Path(ctx.cache_dir)
+    ref = take_node(soulrun, ctx)["public_plan_ref"]
+    index_path = cache / "_index.json"
+    if ownership == "terminal":
+        host.mark_interrupted(cache, reason="Test terminal delivery fixture.")
+        soulrun(user_message="cancel", session_id=session, **HOST)
+        assert json.loads(index_path.read_bytes())["run_state"] == "ABANDONED"
+    assert _records.write_delivered(cache, {_screen.SCREEN, f"{_screen.WAITING}0000:{ref}"},
+                                    turn=_records.delivery_turn(cache))
+    if ownership == "foreign":
+        index = json.loads(index_path.read_bytes())
+        index["engine_build_sha256"] = "0" * 64
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+
+    file = _records.delivered_path(cache)
+    before = file.read_bytes()
+    raw_index = index_path.read_bytes()
+    if ownership == "foreign":
+        completed = subprocess.CompletedProcess([], 1, b'{"status":"ERROR","error":{"code":"RUN_ENGINE_BUILD_MISMATCH"}}')
+    else:
+        completed = subprocess.CompletedProcess([], 0, b'{"status":"PASS"}')
+    monkeypatch.setattr(_cmd.subprocess, "run", lambda *_a, **_kw: completed)
+    assert _cmd.passthrough("next-node", [f"--cache-dir={cache}"]) == completed.returncode
+    stdout = capsys.readouterr().out
+    assert stdout.startswith(completed.stdout.decode("utf-8"))
+    assert "SOULRUN FOR THE HUMAN" in stdout
+    assert index_path.read_bytes() == raw_index
+    if ownership == "foreign":
+        assert file.read_bytes() == before
+    else:
+        assert file.read_bytes() != before
+        assert _screen.SHOWN + ref in _records.read_delivered(cache)
+
+
+def test_closed_stdout_sidecar_uses_actual_engine_resources(soulrun, agent, monkeypatch):
+    from soulrun import _cmd, _engine
+
+    ctx = soulrun(user_message=QUESTION, session_id="native-digest-for-delivery", **HOST)
+    cache = Path(ctx.cache_dir)
+    manifest = _engine.manifest()
+    assert json.loads((cache / "_index.json").read_bytes())["engine_build_sha256"] == manifest["installed_digest"]
+    stale = {**manifest, "installed_digest": "0" * 64}
+    monkeypatch.setattr(_engine, "manifest", lambda: stale)
+    assert _cmd._note_undelivered(str(cache), {"delivered": False})
+
+
+@pytest.mark.parametrize("action", ("expand", "clear"))
+def test_concurrent_delivery_updates_do_not_lose_or_restore_a_sidecar(soulrun, agent, monkeypatch, action):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import Event
+    from soulrun import _records, _screen, _slim
+
+    ctx = soulrun(user_message=QUESTION, session_id="concurrent-sidecar", **HOST)
+    cache = Path(ctx.cache_dir)
+    assert _screen.mark(cache)
+    name = "plan.99.test.v1.txt"
+    ref = f"⟦engine:{cache.name}/{name}⟧"
+    public = cache / "_public"
+    public.mkdir(exist_ok=True)
+    (public / name).write_text("concurrent output fixture", encoding="utf-8")
+    first_waiting, release_first, second_started = Event(), Event(), Event()
+    write = _records.write_whole
+
+    def delay_slim_write(path, text):
+        if path == _records.delivered_path(cache) and "functions:Final" in json.loads(text)["pieces"]:
+            first_waiting.set()
+            assert release_first.wait(12)
+        return write(path, text)
+
+    def second_action():
+        second_started.set()
+        if action == "clear":
+            _records.clear_delivered(cache)
+        else:
+            return _screen.expand([ref], cache)
+
+    monkeypatch.setattr(_records, "write_whole", delay_slim_write)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(_slim.part_for, ["Engine.final-answer"], cache)
+        second = None
+        try:
+            assert first_waiting.wait(10)
+            second = workers.submit(second_action)
+            assert second_started.wait(10)
+            try:
+                second.result(timeout=2)
+            except TimeoutError:
+                pass
+        finally:
+            release_first.set()
+        assert "Engine.final-answer" in first.result(timeout=10)
+        assert second is not None
+        result = second.result(timeout=10)
+
+    pieces = _records.read_delivered(cache)
+    if action == "clear":
+        assert pieces is None
+    else:
+        assert "concurrent output fixture" in result
+        assert {"functions:Final", _screen.SHOWN + ref} <= pieces
+
+
+
+@pytest.mark.parametrize(("phase", "closed_pipe"), [("native", False), ("native", True), ("presentation", False)])
+def test_a_late_passthrough_reply_cannot_mark_the_new_turn(soulrun, agent, monkeypatch, capsysbinary, phase, closed_pipe):
+    from soulrun import _cmd, _records, _screen, _slim
+
+    session = "late-native-reply"
+    first = soulrun(user_message=QUESTION, session_id=session, host_turn_id="older", **HOST)
+    cache = Path(first.cache_dir)
+    served = take_node(soulrun, first)
+    assert commit(soulrun, first, route_payload(served, "demo_aiap"))["status"] == "COMMITTED"
+    result = soulrun(cmd="next-node", cache_dir=cache)
+    assert result.ok and result.json()["node"]["name"] == "Router.cache-setup"
+    raw = result.stdout.encode("utf-8")
+    sidecar = _records.delivered_path(cache)
+    notes = sidecar.parent.parent / _records.UNDELIVERED / sidecar.name.replace(".json", ".jsonl")
+    newer = []
+
+    def start_new_turn():
+        ctx = soulrun(user_message="继续", session_id=session, host_turn_id="newer", **HOST)
+        assert ctx.cache_dir == str(cache) and ctx.program_form == "slim"
+        assert _screen.mark(cache)
+        newer.append(sidecar.read_bytes())
+
+    def delayed_native(line, **kwargs):
+        if phase == "native":
+            start_new_turn()
+        return subprocess.CompletedProcess(line, 0, raw)
+
+    monkeypatch.setattr(_cmd.subprocess, "run", delayed_native)
+    if phase == "presentation":
+        node_part = _slim.node_part
+
+        def delayed_node_part(*args, **kwargs):
+            start_new_turn()
+            return node_part(*args, **kwargs)
+
+        monkeypatch.setattr(_slim, "node_part", delayed_node_part)
+    if closed_pipe:
+        monkeypatch.setattr(sys, "stdout", _ClosedPipe())
+    exit_code = _cmd.passthrough("next-node", [f"--cache-dir={cache}"])
+    result = capsysbinary.readouterr()
+    if closed_pipe:
+        assert exit_code == _cmd.REPLY_NOT_PRINTED and b"SOULRUN_REPLY_NOT_PRINTED" in result.err
+    else:
+        assert exit_code == 0 and result.out == raw
+    assert newer and sidecar.read_bytes() == newer[0]
+    assert json.loads(newer[0])["host_turn_id"] == "newer"
+    assert not notes.exists()
+
+
+def test_passthrough_without_launch_receipt_returns_only_native_bytes(soulrun, tmp_path, monkeypatch, capsysbinary):
+    from soulrun import _cmd, _screen, _slim
+
+    raw = b'{"status":"PASS"}'
+    monkeypatch.setattr(_cmd.subprocess, "run", lambda line, **kw: subprocess.CompletedProcess(line, 0, raw))
+    attempted = []
+    monkeypatch.setattr(_slim, "node_part", lambda *args, **kwargs: attempted.append("node"))
+    monkeypatch.setattr(_screen, "human_part", lambda *args, **kwargs: attempted.append("screen"))
+    cache = tmp_path / ".execution_cache" / "1"
+    assert _cmd.passthrough("next-node", [f"--cache-dir={cache}"]) == 0
+    assert capsysbinary.readouterr().out == raw and not attempted and not cache.exists()

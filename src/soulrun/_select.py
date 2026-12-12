@@ -14,6 +14,8 @@ Words used here:
 from __future__ import annotations
 
 import os
+import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,6 +26,7 @@ ENGINE_MARKERS = ("python_tools", "main.aisop.json")   # what an engine *program
 CACHE_DIRNAME = ".execution_cache"                    # the engine's own folder of runs, inside soulrun_cache_dir
 NOTES_DIRNAME = ".soulrun"                            # SoulRun's own notes, inside soulrun_cache_dir (see _records)
 ENV_SOULRUN_CACHE_DIR = "SOULRUN_CACHE_DIR"
+ENV_MANAGED_CACHE_PARENT = "SOULRUN_MANAGED_CACHE_PARENT"
 ENV_AGENT_DIR = "SOULRUN_AGENT_DIR"
 ENTRY_FILES = {"aiap": "main.aisop.json", "aisp": "aisp.aisop.json"}
 # A program folder's registry script: in the agent-folder layout the engine runs it (with the interpreter running
@@ -131,8 +134,71 @@ def program_places(*, agent_dir=None, aiap_dir=None, aisp_dir=None) -> tuple[Pat
     return agent, big(aiap_dir, "aiap_dir"), big(aisp_dir, "aisp_dir"), sources
 
 
+def _cache_path_details(path: Path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _plain_cache_directory(path: Path) -> bool:
+    info = _cache_path_details(path)
+    return info is None or (stat.S_ISDIR(info.st_mode)
+                            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _managed_cache_place(configured: str) -> Path:
+    """Use a verified installed build's own child of a provisioned, non-cache parent."""
+    from . import _engine
+
+    invalid_parent = "Use an existing, separate directory outside every SoulRun cache tree."
+    try:
+        if not configured.strip():
+            raise ValueError("empty managed parent")
+        stated_parent = Path(configured).expanduser()
+        if not stated_parent.is_absolute():
+            raise ValueError("managed parent is not absolute")
+        parent = stated_parent.resolve(strict=True)
+        if not parent.is_dir():
+            raise ValueError("not a directory")
+        markers = {SOULRUN_CACHE, CACHE_DIRNAME, NOTES_DIRNAME}
+        for ancestor in (parent, *parent.parents):
+            if ancestor.name.casefold() in markers or any(
+                _cache_path_details(ancestor / name) is not None for name in (CACHE_DIRNAME, NOTES_DIRNAME)
+            ):
+                raise ValueError("inside a SoulRun cache tree")
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise UsageError("SOULRUN_MANAGED_CACHE_PARENT_INVALID", invalid_parent,
+                         field=ENV_MANAGED_CACHE_PARENT) from exc
+
+    expected = _engine.manifest().get("installed_digest")
+    actual = _engine.installed_digest_now()
+    if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected) or expected != actual:
+        raise UsageError("SOULRUN_MANAGED_ENGINE_UNVERIFIED", "The installed engine does not match its manifest.",
+                         field="engine", expected="the verified installed engine build")
+    child = parent / actual
+    try:
+        if not all(_plain_cache_directory(path) for path in
+                   (child, child / CACHE_DIRNAME, child / NOTES_DIRNAME)):
+            raise ValueError("managed cache path is not a plain directory")
+    except (OSError, ValueError) as exc:
+        raise UsageError("SOULRUN_MANAGED_CACHE_ROOT_INVALID",
+                         "A managed cache root or its data directory is not a plain directory.",
+                         field=ENV_MANAGED_CACHE_PARENT) from exc
+    return child
+
+
 def _cache_place(agent: Path, soulrun_cache_dir=None) -> tuple[Path, str]:
-    """Where the runs go and who said so: argument > environment variable > <agent folder>/.soulrun_cache."""
+    """Opted-in managed roots constrain explicit paths. Otherwise preserve legacy precedence."""
+    configured = os.environ.get(ENV_MANAGED_CACHE_PARENT)
+    if configured is not None:
+        cache = _managed_cache_place(configured)
+        for stated in (soulrun_cache_dir, os.environ.get(ENV_SOULRUN_CACHE_DIR) or None):
+            if stated is not None and Path(str(stated)).expanduser().absolute() != cache:
+                raise UsageError("SOULRUN_MANAGED_CACHE_ROOT_MISMATCH",
+                                 "An explicit cache directory differs from the selected managed build root.",
+                                 field="soulrun_cache_dir", expected=str(cache))
+        return cache, "managed"
     if soulrun_cache_dir is not None:
         return Path(str(soulrun_cache_dir)).expanduser().resolve(), "argument"
     if os.environ.get(ENV_SOULRUN_CACHE_DIR):

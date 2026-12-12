@@ -25,6 +25,11 @@ PRIVATE = (
     '.venv-tools/local.py', 'venv-tools/local.py', '.tox/local.py', '.nox/local.py',
     'release-dist/pkg.whl', 'release-dist-review/pkg.tar.gz', 'dist/pkg.whl', 'build/local.py',
     '.coverage.123', 'coverage.xml', 'AUTH.JSON', 'auth.json/nested.txt',
+    '.git-credentials', '.config/git/credentials', '.azure/profile.json', '.kube/config',
+    '.envrc', '.envrc.local', '.claude.json', '.claude.json.backup', 'keys/id_ed25519_sk',
+    'auth.json.bak', 'credentials.json.bak', 'debug.log.1.gz', 'junit_linux.xml', 'pytest-report.win.xml',
+    'soulrun-answer-abc.txt', 'soulrun-message-abc/input.txt', 'data.sqlite3-wal', 'data.db-shm',
+    'data.sqlite-journal', 'nested.whl', 'soulrun-0.tar.gz',
 )
 
 
@@ -91,7 +96,10 @@ def test_private_material_is_refused_by_path_even_without_a_known_token(checker,
     assert any('secrets file' in line or 'private or local-configuration' in line for line in problems)
 
 
-@pytest.mark.parametrize('relative', ['.env.example', 'settings.json', 'data/neutral.jsonl', 'public.pem.example'])
+@pytest.mark.parametrize('relative', [
+    '.env.example', 'settings.json', 'data/neutral.jsonl', 'public.pem.example',
+    '.config/git/config', '.config/git/credentials.example', 'credentials.json.example', '.claude.json.example',
+])
 def test_safe_source_templates_and_neutral_data_still_pass(checker, tmp_path, relative):
     path = source_archive(tmp_path, [regular('soulrun-0/examples/' + relative)])
     assert checker.check_sdist(path) == []
@@ -101,6 +109,22 @@ def test_a_template_name_does_not_exempt_a_sensitive_body(checker, tmp_path):
     marker = ('sk-' + 'A' * 40).encode()
     path = source_archive(tmp_path, [regular('soulrun-0/examples/.env.example', marker)])
     assert any('credential' in line for line in checker.check_sdist(path))
+
+
+def test_rules_filename_is_not_a_content_exemption(checker, tmp_path):
+    marker = ('sk-' + 'A' * 40).encode()
+    path = source_archive(tmp_path, [regular('soulrun-0/tools/privacy_rules.py', marker)])
+    problems = checker.check_sdist(path)
+    assert any('credential' in line for line in problems)
+    assert marker.decode() not in repr(problems)
+
+
+def test_extra_privacy_words_in_member_names_are_not_echoed(checker, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('SOULRUN_PRIVACY_WORDS', 'synthetic-host')
+    path = source_archive(tmp_path, [regular('soulrun-0/docs/SYNTHETIC-HOST.txt')])
+    problems = checker.check_sdist(path)
+    assert any('private member name' in line for line in problems)
+    assert 'synthetic-host' not in (repr(problems) + capsys.readouterr().out).lower()
 
 
 @pytest.mark.parametrize('name', [

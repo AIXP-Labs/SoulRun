@@ -31,6 +31,148 @@
     "budget"
   ],
   "properties": {
+    "native_join_handoff": {
+      "type": "object",
+      "required": ["state", "generation", "intent_sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "state": { "enum": ["offered", "claimed"] },
+        "generation": { "type": "integer", "enum": [1, 2] },
+        "intent_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "recovery_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      },
+      "oneOf": [
+        {
+          "properties": { "generation": { "enum": [1] } },
+          "not": { "required": ["recovery_sha256"] }
+        },
+        {
+          "required": ["recovery_sha256"],
+          "properties": {
+            "state": { "enum": ["claimed"] },
+            "generation": { "enum": [2] }
+          }
+        }
+      ]
+    },
+    "native_serial_convergence": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "map_item_launch_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "confirmation_failure_report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "authority",
+        "question_id",
+        "trace_id",
+        "source_node",
+        "source_visit",
+        "error_type",
+        "reason",
+        "handler_node",
+        "route_source",
+        "handler_step",
+        "message",
+        "document_sha256",
+        "pause_cache_sha256",
+        "gate_sha256"
+      ],
+      "properties": {
+        "kind": {
+          "const": "native_print"
+        },
+        "authority": {
+          "const": "none"
+        },
+        "question_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "trace_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_node": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handler_node": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handler_step": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_visit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "error_type": {
+          "enum": [
+            "confirm_timeout",
+            "confirm_rejected"
+          ]
+        },
+        "route_source": {
+          "enum": [
+            "exact_type",
+            "default",
+            "error_edge"
+          ]
+        },
+        "document_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "pause_cache_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "gate_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "source_step": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parent_node": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parent_visit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "parent_call_step": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parent_document_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "parent_manifest_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
     "revisit_events": {
       "type": "array",
       "items": {
@@ -78,7 +220,8 @@
           "reason": {
             "enum": [
               "error_route",
-              "graph_backedge"
+              "graph_backedge",
+              "confirmation_retry"
             ]
           },
           "source_gate_ref": {
@@ -102,6 +245,12 @@
     "engine_version": {
       "type": "string",
       "minLength": 1
+    },
+    "engine_build_sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
     },
     "trace_id": {
       "type": "string",
@@ -462,7 +611,8 @@
             "type": "integer",
             "minimum": 0,
             "description": "Sub nodes committed in this frame so far."
-          }
+          },
+          "call_binding": {"$ref": "#/$defs/bound_module_call"}
         }
       }
     },
@@ -1631,6 +1781,12 @@
                   "null"
                 ],
                 "pattern": "^[0-9a-f]{64}$"
+              },
+              "call_binding": {"$ref": "#/$defs/bound_module_call"},
+              "completion_sha256": {
+                "type": ["string", "null"],
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "Digest of the authoritative write-once module completion receipt after closure."
               }
             },
             "description": "Module node: the sub-graph frame it opened (doc 05 §4.2/§4.3)."
@@ -2257,6 +2413,81 @@
     }
   },
   "$defs": {
+    "bound_module_call": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Engine-owned identity of a single explicit result-bearing subgraph call.",
+      "required": [
+        "run",
+        "frame",
+        "step",
+        "receiver",
+        "source_sha256",
+        "terminals"
+      ],
+      "properties": {
+        "run": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "frame": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "parent",
+            "parent_visit",
+            "doc",
+            "task",
+            "ns",
+            "dir"
+          ],
+          "properties": {
+            "parent": {
+              "type": "string",
+              "minLength": 1
+            },
+            "parent_visit": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "doc": {
+              "type": "string",
+              "minLength": 1
+            },
+            "task": {
+              "type": "string",
+              "minLength": 1
+            },
+            "ns": {
+              "type": "string",
+              "minLength": 1
+            },
+            "dir": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "step": {
+          "type": "string",
+          "pattern": "^step[0-9]+(?:_[A-Za-z0-9]+)?$"
+        },
+        "receiver": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "source_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "terminals": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
     "timestamp": {
       "type": "string",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"

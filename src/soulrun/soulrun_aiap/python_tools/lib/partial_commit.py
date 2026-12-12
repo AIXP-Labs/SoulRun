@@ -1,5 +1,6 @@
 """Forward a proven original transition under the recovery policy; never replay business."""
 import copy
+import os
 import re
 from pathlib import Path
 from . import write_observation as wo
@@ -128,14 +129,24 @@ def record_recovery(store, index, row, verified, authorization):
     return record
 
 
+def require_unstopped(store):
+    """Recheck the native Stop fence while holding the run's recovery lock."""
+    from . import stop_state, engine_core as ec
+
+    if stopped := stop_state.stop_fence(store.cache_dir):
+        raise ec.EngineError(stopped['code'], stopped['message'])
+
+
 def recover_unrecorded(store, index):
-    from . import engine_core as ec, tool_faults
+    from . import engine_core as ec, original_pause_owner, tool_faults
     import prepare_cache
+    require_unstopped(store)
     row = original_intent(store, index)
     verified = proof(store.cache_dir, index, row or {})
     if not row or not verified:
         raise ec.EngineError('ENGINE_ORPHAN_WRITE_SET_UNPROVEN', 'No complete original transition proof; preserve it and stop.')
     policy = prepare_cache.resume_interrupted_policy()
+    original_pause_owner.require_recovery(store, index, row, verified, policy)
     directory = store.cache_dir / RECOVERIES
     if not _regular_path(directory):
         raise ec.EngineError('ENGINE_ORPHAN_WRITE_SET_UNPROVEN', 'Recovery diagnostic path changed; preserve and stop.')
@@ -409,6 +420,129 @@ def prepare(store, index, entry, visit, last, *, pause_record=None, hsaw_events=
         hsaw_events=copy.deepcopy(hsaw_events), shared_ledger=shared, dispatch=dispatch))
 
 
+def _prove_bound_completion(store, index, program, entry, visit, cache_path, last, writes):
+    """Allow only the write-once receipt the original child transition can produce."""
+    from . import engine_core as ec, module_completion
+
+    frame = ec._frame_of(index, entry)
+    call = (frame or {}).get('call_binding')
+    if not call:
+        return None
+    payload, machine = last['payload'], last['machine']
+    status = 'FAIL' if machine.get('assertion_failed') else payload['status']
+    view = ec._view_for(program, entry)
+    closure = ec._bound_close_spec(index, program, entry, view, payload, status)
+    if closure is None:
+        return None
+    outcome, terminal, terminal_visit = closure
+    path = module_completion.receipt_path(store, call)
+    if not _regular_path(path):
+        raise ValueError('The bound completion receipt path is redirected.')
+    observed = [item for item in writes if Path(item['path']) == path]
+    exists = store.exists_path(path)
+    if not observed and not exists:
+        return None
+    if len(observed) != 1 or observed[0]['path'] != str(path) or observed[0].get('before_sha256') != 'ABSENT':
+        raise ValueError('The bound completion receipt lacks an exact original write intent.')
+
+    # The durable index still points at the child before its original commit.
+    # Replay would first pin that exact cache, then derive and seal its receipt.
+    projected = copy.deepcopy(index)
+    node = projected['nodes'][ec._node_key(entry['name'], visit)]
+    node['cache_sha256'] = sha256_bytes(store.read_bytes(cache_path))
+    node['status'] = {'PASS': 'COMMITTED', 'PARTIAL': 'COMMITTED', 'DEGRADED': 'DEGRADED', 'FAIL': 'FAILED'}[status]
+    expected = dumps(module_completion._receipt(store, projected, call, outcome, terminal, terminal_visit)).encode('utf-8')
+    digest = sha256_bytes(expected)
+    original = observed[0]
+    if (original.get('expected_sha256') != digest or original.get('sha256') not in {None, digest}
+            or (exists and store.read_bytes(path) != expected)):
+        raise ValueError('The bound completion receipt differs from the exact original child transition.')
+    return path
+
+
+def _native_loading_failure_matches(store, index, program, entry, view, intent, cache, last, failure, native_failure):
+    from . import engine_core as ec, module_order
+
+    plan = module_order.boundary(program, entry, view)
+    if not plan or plan.get('bound') or plan['within_step']:
+        return False
+    visit = intent['visit']
+    served = ec._served_steps(entry, program)
+    call = next((step for step in view['steps'] if step['key'] == plan['call_step']), None)
+    target = (view.get('unresolved_native_call') or view['module'])['target']
+    indexed_mode = index['program'].get('execution_loading_mode')
+    if (call is None or not ec._native_failure_call_matches(call, target)
+            or indexed_mode in ('node', 'normal') and indexed_mode != program.execution_loading_mode
+            or any(step.get('sys') for step in served if step['key'] not in (*plan['pre_steps'], call['key']))
+            or any(step['key'] != call['key'] and step.get('sub_task') for step in served)
+            or last['payload'].get('error_type') != ec._native_module_failure_error(failure)
+            or last['payload']['status'] != 'FAIL' or last['payload']['output'] != {}
+            or last['payload'].get('vars') or last.get('gate_answer')):
+        return False
+    expected = dict(failure, caller_document=entry.get('doc') or program.entry_file,
+                    caller_task=entry.get('task') or 'main', caller_node=entry['name'],
+                    caller_visit=visit, caller_step=call['key'])
+    dispatcher = last['machine'].get('dispatch') or {}
+    if dispatcher.get('ticket'):
+        expected['original_agent'] = ec._native_loader_owner(store, index, entry, visit, dispatcher['ticket'])
+    elif program.execution_loading_mode == 'node':
+        inline_owner = ec._native_node_inline_loader_owner(store, index, program, entry, visit)
+        if inline_owner is None:
+            return False
+        expected['original_inline'] = inline_owner
+    completed = plan['pre_steps']
+    steps = dict(done=completed, remaining=[step['key'] for step in served if step['key'] not in completed],
+                 not_applicable=[])
+    if last['payload']['steps'] != steps:
+        return False
+    if not plan['needs_prefix']:
+        return expected == native_failure and intent['before_cache_sha256'] == 'ABSENT'
+    key = ec._node_key(entry['name'],visit)
+    prefix_sha = index['nodes'][key].get('cache_sha256')
+    prefix_marker = dict(state='ACCEPTED', pre_steps=completed, call_step=call['key'], within_step=False)
+    expected['prefix_cache_sha256'] = prefix_sha
+    if (not prefix_sha or prefix_sha != intent['before_cache_sha256'] or expected != native_failure
+            or len(cache.get('continuations') or []) != 1 or cache.get('gate')
+            or cache.get('node') != entry['name'] or cache.get('visit') != visit
+            or cache['machine'].get('module_prefix') != prefix_marker
+            or cache['machine'].get('trace_id') != index['trace_id']
+            or cache['machine'].get('assertion_failed')
+            or index['nodes'][key].get('module_prefix') != prefix_marker):
+        return False
+    previous = dict(cache, continuations=[])
+    if sha256_bytes(dumps(previous).encode()) != prefix_sha:
+        return False
+    prior_steps = cache['payload']['steps']
+    if (cache['payload']['status'] != 'PARTIAL'
+            or (cache['payload'].get('module_control') or {}).get('action') != 'enter'
+            or len(prior_steps['done']) != len(steps['done']) or set(prior_steps['done']) != set(steps['done'])
+            or len(prior_steps['remaining']) != len(steps['remaining']) or set(prior_steps['remaining']) != set(steps['remaining'])
+            or prior_steps['not_applicable']):
+        return False
+    for source in cache['payload']['evidence'].get('sources', []):
+        if source.get('path') and source.get('sha256') and not _verified_prefix_source(source):
+            return False
+    return True
+
+
+def _verified_prefix_source(source):
+    # Capture through the existing descriptor-pinned regular-file reader. A
+    # once-valid locator must not make recovery read an unbounded replacement.
+    from . import aisp_entry, engine_core as ec
+
+    path = Path(source['path'])
+    length = source.get('bytes')
+    if not path.is_absolute() or type(length) is not int or not 0 <= length <= ec.PROC_MAX_BYTES:
+        return False
+    reader = aisp_entry._read_windows if os.name == 'nt' else aisp_entry._read_posix
+    try:
+        name = aisp_entry._components(path.name)
+        contents = reader(path.parent, name, length)
+    except (aisp_entry.AispEntryError, OSError, ValueError):
+        return False
+    return len(contents) == length and sha256_bytes(contents) == source['sha256']
+
+
 def proof(cache_dir, index, row):
     from . import engine_core as ec, dispatch_lifecycle, fault_reentry, tool_faults
     try:
@@ -446,6 +580,103 @@ def proof(cache_dir, index, row):
         if sha256_bytes(dumps(normalized).encode()) != intent['last_sha256'] \
                 or last['machine'].get('trace_id') != index['trace_id'] \
                 or last['machine'].get('engine_version') != index['engine_version']:
+            return None
+        payload = last['payload']
+        output = payload.get('output')
+        typed = last['machine'].get('typed_mapped_output')
+        needs_typed_proof = (payload.get('status') == 'PASS' and 'output' in payload
+                             and (output is None or type(output) is list)
+                             and not last['machine'].get('assertion_failed'))
+        if (typed is not None) != needs_typed_proof:
+            return None
+        if typed is not None:
+            raw = store.read_bytes(store.cache_dir / request['payload_ref'])
+            if sha256_bytes(raw) != request['payload_sha256']:
+                return None
+            scope = ec._typed_mapped_output_scope(index, ec._read_run_input(store), program, entry, request.get('agent_ticket'))
+            if (ec._typed_mapped_output_evidence(scope, strict_loads(raw.decode('utf-8'))) != typed
+                    or ec._typed_mapped_output_evidence(scope, payload) != typed):
+                return None
+            if any(source.get('path') and source.get('sha256') and not _verified_prefix_source(source)
+                   for source in payload['evidence'].get('sources', [])):
+                return None
+        mapping_failure = last['machine'].get('output_mapping_error')
+        if mapping_failure is not None or 'output' not in payload:
+            raw = store.read_bytes(store.cache_dir / request['payload_ref'])
+            scope = ec._typed_mapped_output_scope(index, ec._read_run_input(store), program, entry, request.get('agent_ticket'))
+            original = strict_loads(raw.decode('utf-8'))
+            if (sha256_bytes(raw) != request['payload_sha256'] or not ec._missing_mapped_output(scope, original)
+                    or 'output' in payload or payload.get('status') != 'FAIL'
+                    or 'next_hint' in payload or pause or last.get('gate_answer')):
+                return None
+            expected = None if last['machine'].get('assertion_failed') else ec._mapping_failure_record(entry['name'], intent['visit'])
+            if mapping_failure != expected or payload.get('error_type') != (expected and expected['type']):
+                return None
+        native_failure = last['machine'].get('module_load_failure')
+        if native_failure is not None or request.get('native_module_failure') is not None:
+            view = ec._view_for(program, entry)
+            failure = (ec._closed_function_first_use_fault(store, index, program, entry)
+                       if (native_failure or {}).get('function_use') else ec._native_module_failure(program, entry, view))
+            if not failure or request.get('native_module_failure') != native_failure:
+                return None
+            if not _native_loading_failure_matches(store, index, program, entry, view,
+                                                   intent, cache, last, failure, native_failure):
+                return None
+        function_failure = last['machine'].get('function_use_failure')
+        if function_failure is not None or request.get('native_function_failure') is not None:
+            expected = ec._external_function_first_use_fault(store, index, program, entry)
+            payload = last['payload']
+            if (not expected or expected != function_failure or expected != request.get('native_function_failure')
+                    or intent['before_cache_sha256'] != 'ABSENT' or payload['status'] != 'FAIL'
+                    or payload['output'] != {} or payload.get('vars') or any(payload['steps'].values())
+                    or payload.get('error_type') != ec._MODULE_METADATA_ERROR or last.get('gate_answer')):
+                return None
+        from . import map_first_dispatch, map_parent_step
+        map_settlement = last["machine"].get("map_first_settlement")
+        if map_first_dispatch.is_driver(program, entry):
+            from .accepted_map_collection import CollectionConsumer
+
+            if type(map_settlement) is not dict or map_settlement != request.get("native_map_settlement"):
+                return None
+            consumer = CollectionConsumer(index["trace_id"], intent["node"], intent["visit"])
+            receipt_pins = (map_settlement["receipt_sha256"], map_settlement["second_receipt_sha256"])
+            if "item_limit_failure" in map_settlement:
+                if any(key in map_settlement for key in ("structured_child_sha256","ordinary_pair_sha256","paired_plan_sha256")):
+                    return None
+                verified = map_first_dispatch.item_limit_failure_locked(store,index,consumer)
+            elif "structured_child_sha256" in map_settlement:
+                from . import map_structured_completion
+
+                if "ordinary_pair_sha256" in map_settlement or "paired_plan_sha256" in map_settlement:
+                    return None
+                verified = map_structured_completion.settlement_locked(
+                    store,index,consumer,map_settlement["structured_child_sha256"])
+            elif "ordinary_pair_sha256" in map_settlement:
+                from . import map_ordinary_receipts
+
+                if 'paired_plan_sha256' in map_settlement:
+                    return None
+                verified = map_ordinary_receipts.settlement_locked(store,index,consumer,map_settlement['ordinary_pair_sha256'])
+            elif "paired_plan_sha256" in map_settlement:
+                from . import map_paired_dispatch
+
+                verified = map_paired_dispatch.settlement_locked(store, index, consumer, receipt_pins)
+            else:
+                verified = map_first_dispatch.settlement_locked(store, index, consumer, *receipt_pins)
+            stored_parent = map_settlement.get('parent_step') or {}
+            if type(stored_parent) is not dict:
+                return None
+            own = None if "item_limit_failure" in verified else map_parent_step.prepare_locked(
+                store, index, consumer, verified, stored_parent.get('result_sha256'))
+            verified, terminal = map_parent_step.settlement_payload(program, consumer, verified, own)
+            payload = last["payload"]
+            if (verified != map_settlement or intent["before_cache_sha256"] != "ABSENT"
+                    or payload["status"] != terminal['status'] or payload.get('error_type') != terminal.get('error_type')
+                    or payload["output"] != terminal['output'] or payload.get("vars") or payload['steps'] != terminal['steps']
+                    or payload['evidence'].get('sys_assert_results', []) != terminal['assertion_evidence']
+                    or last.get("gate_answer")):
+                return None
+        elif map_settlement is not None or request.get("native_map_settlement") is not None:
             return None
         dispatch = intent.get('dispatch')
         machine_dispatch = last['machine'].get('dispatch') or {}
@@ -603,6 +834,10 @@ def proof(cache_dir, index, row):
             gate['consumed_by_commit'] = False
             if sha256_bytes(dumps(gate).encode()) != intent['gate_sha256']:
                 return None
+        if not pause:
+            completion = _prove_bound_completion(store, index, program, entry, intent['visit'], path, last, observed['writes'])
+            if completion is not None:
+                allowed.add(completion)
         for written in observed['writes']:
             target = Path(written['path'])
             if target not in allowed or not _regular_path(target):
@@ -623,6 +858,9 @@ def proof(cache_dir, index, row):
                 if sha256_bytes(dumps(gate).encode()) != written.get('before_sha256'):
                     return None
         pre = None if pause else ec._prevalidate_advance(store, index, ec._read_run_input(store), program, entry, last['payload'])
+        from . import native_serial_convergence
+        if last["machine"].get(native_serial_convergence.KEY) != (pre or {}).get(native_serial_convergence.KEY):
+            return None
         return dict(store=store, program=program, entry=entry, visit=intent['visit'], cache=cache,
                     path=path, last=last, pre=pre, frame_closed_at=frame_closed_at, pause_record=pause,
                     preserved_evidence_sha256=preserved_evidence, hsaw_events=hsaw_events,
@@ -656,16 +894,18 @@ def _apply_verified(verified, index):
 
 
 def recover(cache_dir):
-    from . import engine_core as ec, tool_faults
+    from . import engine_core as ec, original_pause_owner, tool_faults
     store = RunStore(cache_dir)
     with store.lock():
         index = store.read_index()
+        require_unstopped(store)
         row = tool_faults.current(cache_dir, index)
         permit = tool_faults.retry_permit(cache_dir)
         verified = proof(cache_dir, index, row or {})
         if not verified or permit.get('state') != 'CONSUMED' or permit.get('strategy') != 'FORWARD_ORPHAN_COMMIT' \
                 or permit.get('fault_sha256') != row.get('sha256'):
             raise ec.EngineError('ENGINE_FAULT_REENTRY_INVALID', 'Exact orphan write set or human permit changed; do not replay business.')
+        original_pause_owner.require_recovery(store, index, row, verified, None)
         if row['error']['code'] == ORPHAN_CODE:
             record_recovery(store, index, row, verified, dict(kind='human', question_id=permit['question_id'],
                 answer_text_original=permit['answer_text_original'], answer_source_ref='_host_lifecycle.json',

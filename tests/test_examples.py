@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from conftest import ROOT
 from helpers import HOST, QUESTION, candidates, commit, gate_payload, index, runs, take_node
 
@@ -79,6 +80,7 @@ def test_the_program_door_tells_the_engine_its_model_starts_no_sub_agents_whatev
         arguments = SimpleNamespace(message_file=str(message), provider=provider, model="claude-acp/sonnet",
                                     conversation=f"sub-agents-{provider}")
         assert asyncio.run(example._main(arguments)) == 0
+        assert capsys.readouterr().out == FakeSession().reply + "\n"
     turn = asyncio.run(example.one_turn(FakeSession(), QUESTION, conversation="sub-agents-direct"))
     folder = agent / ".soulrun_cache"
     assert runs(folder) == [1, 2, 3] and Path(turn.ctx.cache_dir).name == "3"
@@ -120,6 +122,84 @@ class RefModel:
     """Acts as a model does on a text-only turn: its whole reply is the reference line the instructions name."""
     async def query(self, prompt: str, *, user_id=None) -> str:
         return re.search(r"⟦engine:[^⟧]+⟧", prompt).group(0)
+
+
+@pytest.mark.parametrize("message", ["", " \t\n"])
+@pytest.mark.parametrize("name", ["minimal_host", "soulacp_host"])
+def test_blank_input_only_shows_the_guide(name, message, agent, monkeypatch, capsys):
+    example = _load(name)
+    if name == "minimal_host":
+        monkeypatch.setattr(example, "send", lambda _: pytest.fail("unexpected model call"))
+        ctx = example.one_turn(message, session_id="blank")
+    else:
+        session = FakeSession()
+        turn = asyncio.run(example.one_turn(session, message, conversation="blank"))
+        assert not session.sent and not turn.needs_human and turn.reply is None and turn.run_state is None
+        ctx = turn.ctx
+    assert ctx.kind == "guide" and ctx.cache_dir is None
+    assert capsys.readouterr().out == ctx.text + "\n"
+
+
+def test_blank_message_file_does_not_start_soulacp(agent, monkeypatch, capsys):
+    example = _load("soulacp_host")
+    monkeypatch.setitem(sys.modules, "soulacp", None)
+    message = agent.parent / "empty.txt"
+    message.write_text(" \n", encoding="utf-8")
+    assert asyncio.run(example._main(SimpleNamespace(message_file=str(message)))) == 0
+    assert capsys.readouterr().out == example.soulrun().text + "\n"
+
+
+@pytest.mark.parametrize("name", ["minimal_host", "soulacp_host"])
+@pytest.mark.parametrize("outcome", ["shown", "broken_pipe", "unresolved"])
+def test_menu_delivery_requires_successful_output(name, outcome, soulrun, agent, monkeypatch):
+    from soulrun import host
+    example = _load(name)
+    ctx = soulrun(user_message=QUESTION, session_id="display", **HOST)
+    assert host.open_restart_question(ctx.cache_dir, instance_started_at="2999-01-01T00:00:00Z")["status"] == "OPENED"
+    question = host.open_question(ctx.cache_dir)
+    assert question["delivered"] is False
+    events = []
+    after_turn = host.after_turn
+
+    def display(text, *, flush=False):
+        if not events:
+            current = host.open_question(ctx.cache_dir)
+            assert current["delivered"] is False and current["text"].strip() in text
+            assert flush and "⟦engine:" not in text
+            events.append("display")
+            if outcome == "broken_pipe":
+                raise BrokenPipeError
+        else:
+            assert text.startswith("-- the run is waiting")
+
+    def record(cache_dir, reply, **kwargs):
+        assert "⟦engine:" in reply and kwargs["response_persisted"] is False
+        events.append("record")
+        return after_turn(cache_dir, reply, **kwargs)
+
+    monkeypatch.setattr(example, "print", display, raising=False)
+    monkeypatch.setattr(host, "after_turn", record)
+
+    def run():
+        if name == "minimal_host":
+            monkeypatch.setattr(example, "send", lambda prompt: asyncio.run(RefModel().query(prompt)))
+            example.one_turn("你好", session_id="display")
+        else:
+            asyncio.run(example.one_turn(RefModel(), "你好", conversation="display"))
+
+    if outcome == "unresolved":
+        monkeypatch.setattr(host, "expand_refs", lambda text, **kwargs: text)
+        with pytest.raises(RuntimeError, match="Unresolved engine reference"):
+            run()
+        assert events == []
+    elif outcome == "broken_pipe":
+        with pytest.raises(BrokenPipeError):
+            run()
+        assert events == ["display"]
+    else:
+        run()
+        assert events == ["display", "record"]
+    assert host.open_question(ctx.cache_dir)["delivered"] is (outcome == "shown")
 
 
 def test_the_program_door_shows_the_gate_as_text_not_as_references(soulrun, agent):

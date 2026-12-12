@@ -132,7 +132,7 @@ def _normalize(protocol: str, data: dict, agent_dir: Path, registry_dir: Path, e
         entry = _entry_path(agent_dir, registry_dir, relative_path, registry_id, entry_name, protocol)
         if protocol == "AIAP":
             loading_mode = raw.get("loading_mode", "normal")
-            if loading_mode not in VALID_LOADING_MODES:
+            if not isinstance(loading_mode, str) or loading_mode not in VALID_LOADING_MODES:
                 raise RegistryError("AIAP_REGISTRY_LOADING_MODE_INVALID", f"{registry_id}:{loading_mode}")
             entries.append(make_entry(protocol, registry_id, entry, name=raw.get("name") or registry_id, version=raw.get("version") or "",
                                   summary=raw.get("summary") or None, loading_mode=loading_mode))

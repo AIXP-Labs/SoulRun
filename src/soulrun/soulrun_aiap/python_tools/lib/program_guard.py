@@ -16,15 +16,37 @@ from . import program_binding, render
 from .run_store import RunStoreError, now_iso, sha256_bytes
 
 
-def assert_run_version(index):
+def current_build_digest():
     from . import engine_core as ec
+    try:
+        return runtime_identity.installed_digest()
+    except OSError as exc:
+        raise ec.EngineError('RUN_ENGINE_BUILD_UNAVAILABLE', 'The installed engine resource digest could not be read.',
+                             field='engine_build_sha256') from exc
+
+
+def assert_run_version(index, *, writable=False):
+    from . import engine_core as ec
+
+    if index.get('run_state') in ec.TERMINAL_STATES and not writable:
+        return
     version = str(index.get('engine_version', ''))
     match = runtime_identity.revision_match(version)
     protected = bool(match and int(match[1]) >= 119) or version.startswith('1.')
-    if protected and version != ec.ENGINE_VERSION and index.get('run_state') not in ec.TERMINAL_STATES:
+    if protected and version != ec.ENGINE_VERSION:
         raise ec.EngineError('RUN_ENGINE_VERSION_MISMATCH',
                              f'Run requires {version}; loaded engine is {ec.ENGINE_VERSION}. '
                              'Preserve this run; use its original engine or start a fresh run. No migration authorized.')
+    if version != ec.ENGINE_VERSION:
+        return
+    required = index.get('engine_build_sha256')
+    if required is None:
+        raise ec.EngineError('RUN_ENGINE_BUILD_UNBOUND', 'This run predates exact engine build binding. '
+                             'Preserve it under the original engine or start a fresh run.',
+                             field='engine_build_sha256')
+    if required != current_build_digest():
+        raise ec.EngineError('RUN_ENGINE_BUILD_MISMATCH', 'This run belongs to another installed engine build. '
+                             'Use the original build or start a fresh run.', field='engine_build_sha256')
 
 
 def check_write_target(target, executor, *, purpose='artifact', cache_dir=None, field=None):
@@ -165,8 +187,16 @@ def reply(store, index, rec, *, hint=None, publish=True):
     if latest and hint is None and not recorded:
         hint = '原文件尚未恢复，保持暂停。' if str(index.get('user_language')).startswith('zh') else 'Original files are not restored; still paused.'
     view['question'] += '\n\n' + str(rec['program_drift']['target'].get('dir')) + '\n' + '\n'.join(details)
-    view['explanation'] += (' 覆盖AISOP与AIAP.md；不覆盖工具脚本或业务数据。' if str(index.get('user_language')).startswith('zh') else
-                            ' Coverage: AISOP and AIAP.md, not tool scripts or business data.')
+    aisp_resource_drift = any(str(row.get('file', '')).startswith(('skill:', 'shared:', 'AISP read-only resources'))
+                              for row in rec['program_drift']['changes'])
+    if aisp_resource_drift:
+        view['explanation'] += (' 复核范围含本次路由绑定的 AISP 只读资源。'
+                                if str(index.get('user_language')).startswith('zh')
+                                else ' This recheck includes the AISP read-only resources bound to the route.')
+    else:
+        view['explanation'] += (' 覆盖AISOP与AIAP.md；不覆盖工具脚本或业务数据。'
+                                if str(index.get('user_language')).startswith('zh')
+                                else ' Coverage: AISOP and AIAP.md, not tool scripts or business data.')
     if recorded:
         label = rec.get('chosen_label') or rec.get('chosen_intent')
         notice = (f'你先前在这道题上的答复「{label}」已经记下，但处理尚未完成；这里不是新的选择。\n\n原问题和选项（只读，不重新开放）：\n'

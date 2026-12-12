@@ -25,7 +25,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import _engine, _select
+from . import _engine, _filelock, _select
+from .errors import SoulRunError
 
 SOULRUN_DIR = _select.NOTES_DIRNAME             # ".soulrun"
 RUNS = "runs"
@@ -123,23 +124,23 @@ def count_turn(soulrun_cache_dir: Path, cache_name: str, *, turn_id=None, host_t
     hands the same run back for the same message within two minutes) is the same turn, keeping its number, only when
     ``host_turn_id`` is the one on file: the same words sent again in a new host turn are the next turn, and so is a
     rebootstrap with no host_turn_id to tell. Best effort: ``turn`` is None when the record cannot be written."""
-    path = Path(soulrun_cache_dir) / SOULRUN_DIR / TURNS / f"{cache_name}.json"
+    notes = Path(soulrun_cache_dir) / SOULRUN_DIR
+    path = notes / TURNS / f"{cache_name}.json"
+    facts = {"turn_id": turn_id, "host_turn_id": host_turn_id, "turn": None, "trace_id": trace_id}
     try:
-        kept = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        kept = {}
-    kept = kept if isinstance(kept, dict) else {}
-    created = entry_mode == "fresh" and not rebootstrap
-    this_run = kept.get("trace_id") == trace_id if kept.get("trace_id") is not None else not created
-    before = kept["turn"] if this_run and isinstance(kept.get("turn"), int) else 0
-    same_turn = rebootstrap and before > 0 and host_turn_id is not None and host_turn_id == kept.get("host_turn_id")
-    facts = {"turn_id": turn_id, "host_turn_id": host_turn_id, "turn": before if same_turn else before + 1}
-    try:
-        write_whole(path, json.dumps({**facts, "trace_id": trace_id}, ensure_ascii=False) + "\n")
-    except OSError:
+        # The prepare lock already owns allocation. Sidecar writers share this
+        # second lock and never take the prepare lock while they hold it.
+        with _filelock.held(notes / DELIVERED, wait=5.0):
+            kept = _read_note(path)
+            created = entry_mode == "fresh" and not rebootstrap
+            this_run = kept.get("trace_id") == trace_id if kept.get("trace_id") is not None else not created
+            previous = kept["turn"] if this_run and isinstance(kept.get("turn"), int) else 0
+            same_turn = rebootstrap and previous > 0 and host_turn_id is not None and host_turn_id == kept.get("host_turn_id")
+            facts["turn"] = previous if same_turn else previous + 1
+            write_whole(path, json.dumps(facts, ensure_ascii=False) + "\n")
+    except (OSError, SoulRunError):
         facts["turn"] = None
     return facts
-
 
 def delivered_path(cache_dir) -> Path:
     """The record of what this turn of a run has been given of the slim program: beside the runs, never in the run's own
@@ -148,43 +149,150 @@ def delivered_path(cache_dir) -> Path:
     return run.parent.parent / SOULRUN_DIR / DELIVERED / f"{run.name}.json"
 
 
-def read_delivered(cache_dir) -> set[str] | None:
-    """The pieces this turn has been given ("system:<section>", "functions:<name>"), or None when the turn was not
-    handed the slim program (no record: the entry-path form, another host, an older SoulRun)."""
+def _read_note(path: Path) -> dict:
     try:
-        record = json.loads(delivered_path(cache_dir).read_text(encoding="utf-8"))
+        contents = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    pieces = record.get("pieces") if isinstance(record, dict) else None
+        return {}
+    return contents if isinstance(contents, dict) else {}
+
+
+def _pieces(record: dict) -> set[str] | None:
+    pieces = record.get("pieces")
     return set(pieces) if isinstance(pieces, list) else None
+
+
+def read_delivered(cache_dir) -> set[str] | None:
+    """The pieces this turn has been given, or None when it did not start with the slim program."""
+    return _pieces(_read_note(delivered_path(cache_dir)))
+
+
+def delivery_run_for_write(cache_dir, *, active_only: bool = False, trace_id: str | None = None) -> Path | None:
+    """Resolve a run whose delivery records this actual engine build owns."""
+    try:
+        run = Path(cache_dir).resolve(strict=True)
+        if run.parent.name != _select.CACHE_DIRNAME or not run.name.isdigit():
+            return None
+        prepare = _engine.load("prepare_cache")
+        index = prepare._read_index(run)
+        if not index or index.get("engine_version") != _engine.version():
+            return None
+        if trace_id is not None and index.get("trace_id") != trace_id:
+            return None
+        if active_only and index.get("run_state") not in prepare.PROTECTED_STATES:
+            return None
+        required = index.get("engine_build_sha256")
+        if required and required == _engine.load("lib.runtime_identity").installed_digest():
+            return run
+    except (OSError, RuntimeError, SoulRunError, ValueError):
+        pass
+    return None
 
 
 TURN_FACTS = ("turn_id", "host_turn_id", "turn")      # which turn a record is about (see the module's docstring)
 
 
-def write_delivered(cache_dir, pieces, *, turn: dict | None = None) -> bool:
-    """Replace the record. A new turn starts it again with ``turn``, the facts of TURN_FACTS; a reply or a request adds
-    to it, and the turn's facts stay as the turn began (docs/05SoulRun 87, #25: they were lost). Best effort: True when
-    written."""
-    if turn is None:
+def _turn_note(path: Path) -> dict:
+    return _read_note(path.parent.parent / TURNS / path.name)
+
+
+def delivery_turn(cache_dir) -> dict | None:
+    """Snapshot the current SDK turn before dispatching an engine command."""
+    turn = _turn_note(delivered_path(cache_dir))
+    if type(turn.get("turn")) is not int or not isinstance(turn.get("trace_id"), str) or not turn["trace_id"]:
+        return None
+    return turn
+
+
+def _same_turn_facts(left: dict, right: dict) -> bool:
+    return all(left.get(key) == right.get(key) for key in TURN_FACTS)
+
+
+def _current_turn(path: Path, turn: dict) -> bool:
+    if turn.get("turn") is None:
+        return "trace_id" not in turn
+    latest = _turn_note(path)
+    return _same_turn_facts(latest, turn) and ("trace_id" not in turn or latest.get("trace_id") == turn["trace_id"])
+
+
+@contextlib.contextmanager
+def _delivery_lock(cache_dir, *, existing: bool = False, turn: dict | None = None, active_only: bool = False):
+    """Serialize SDK changes without taking the prepare or native run lock."""
+    owner = {"active_only": active_only, "trace_id": (turn or {}).get("trace_id")}
+    run = delivery_run_for_write(cache_dir, **owner)
+    path = delivered_path(run) if run is not None else None
+    if path is None or (existing and not path.is_file()):
+        yield None
+        return
+    with contextlib.ExitStack() as stack:
         try:
-            kept = json.loads(delivered_path(cache_dir).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            kept = {}
-        turn = kept if isinstance(kept, dict) else {}
+            stack.enter_context(_filelock.held(path.parent, wait=5.0))
+        except (OSError, SoulRunError):
+            yield None
+            return
+        current = (turn is None or _current_turn(path, turn)) and delivery_run_for_write(run, **owner) == run
+        yield run if current else None
+
+
+@contextlib.contextmanager
+def current_delivery_run(cache_dir, turn: dict | None, *, active_only: bool = False):
+    """Yield the owned run for a write bound to a known current SDK turn."""
+    if turn is None or turn.get("turn") is None or not turn.get("trace_id"):
+        yield None
+        return
+    with _delivery_lock(cache_dir, turn=turn, active_only=active_only) as run:
+        yield run
+
+
+def _write_delivery(path: Path, pieces, turn: dict) -> bool:
+    if not _current_turn(path, turn):
+        return False
+    facts = {key: turn.get(key) for key in TURN_FACTS}
+    if "trace_id" in turn:
+        facts["trace_id"] = turn["trace_id"]
     try:
-        write_whole(delivered_path(cache_dir), json.dumps({**{key: turn.get(key) for key in TURN_FACTS},
-                                                            "pieces": sorted(pieces)}, ensure_ascii=False) + "\n")
+        write_whole(path, json.dumps({**facts, "pieces": sorted(pieces)}, ensure_ascii=False) + "\n")
     except OSError:
         return False
     return True
 
 
-def clear_delivered(cache_dir) -> None:
-    """A turn handed out in another form keeps nothing from an earlier slim turn of the run."""
-    with contextlib.suppress(OSError):
-        delivered_path(cache_dir).unlink()
+@contextlib.contextmanager
+def delivery_update(cache_dir, *, expected_turn: dict | None = None):
+    """Read and update one turn. A historical turn without a trace can still render read-only."""
+    with _delivery_lock(cache_dir, existing=True, turn=expected_turn) as run:
+        path = delivered_path(run if run is not None else cache_dir)
+        kept = _read_note(path)
+        given = _pieces(kept)
+        if expected_turn is not None:
+            if not _current_turn(path, expected_turn) or not _same_turn_facts(kept, expected_turn):
+                given = None
+            elif kept.get("trace_id") != expected_turn["trace_id"]:
+                if kept.get("trace_id") is not None:
+                    given = None
+                run = None
 
+        def update(pieces):
+            return run is not None and given is not None and _write_delivery(path, pieces, kept)
+
+        yield given, update
+
+
+def write_delivered(cache_dir, pieces, *, turn: dict | None = None) -> bool:
+    """Replace the record at the start of a turn. Best effort: True when written."""
+    with _delivery_lock(cache_dir, turn=turn) as run:
+        if run is None:
+            return False
+        path = delivered_path(run)
+        return _write_delivery(path, pieces, _read_note(path) if turn is None else turn)
+
+
+def clear_delivered(cache_dir, *, turn: dict | None = None) -> None:
+    """A turn handed out in another form keeps nothing from an earlier slim turn of the run."""
+    with _delivery_lock(cache_dir, existing=True, turn=turn) as run:
+        if run is not None:
+            with contextlib.suppress(OSError):
+                delivered_path(run).unlink()
 
 def session_runs(soulrun_cache_dir: Path, session_id: str) -> list[tuple[str, dict]]:
     """The notes of one conversation's runs, oldest first: (run name, note)."""

@@ -216,7 +216,7 @@ def handle_runner_recovery(root: str | Path, request, *, resume_mode: bool | Non
     if index is None:
         return _decision("stop", "engine_index_unreadable")
     try:
-        engine_core.program_guard.assert_run_version(index)
+        engine_core.program_guard.assert_run_version(index, writable=True)
     except engine_core.EngineError as exc:
         return _decision('stop', exc.code, message=exc.message)
     state = _read_state(cache_dir)

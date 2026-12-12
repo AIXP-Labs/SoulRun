@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 
 import pytest
 
 from conftest import ROOT
+
+TEST_COMMAND = "python -m pytest -rs ${{ runner.os == 'Windows' && '-n 3 --dist=load --maxschedchunk=4' || '' }}"
+PACKAGE_TIMEOUT = "timeout-minutes: 45"
 
 
 def _job(workflow: str, name: str) -> str:
@@ -22,12 +26,17 @@ def _assert_matrix(workflow: str) -> None:
     assert len(versions) == 1
     assert json.loads(versions[0]) == ["3.11", "3.12", "3.13", "3.14", "3.15"]
     for job in (source, package):
+        assert len(re.findall(r"^        uses: actions/checkout@.*\n        with:\n          persist-credentials: false$", job,
+                              re.MULTILINE)) == 1
         # The OS flow list is intentionally literal, not an arbitrary YAML expression.
         assert re.findall(r"^        os: (.*)$", job, re.MULTILINE) == ["[ubuntu-latest, windows-latest]"]
         assert "      fail-fast: false\n" in job
         assert "continue-on-error" not in job
-        assert "        run: python -m pytest -rs\n" in job
+        assert re.findall(r"^        run: (python -m pytest\b.*)$", job, re.MULTILINE) == [TEST_COMMAND]
+    assert "    timeout-minutes: 40\n" in source
+    assert f"    {PACKAGE_TIMEOUT}\n" in package
     assert '          python-version: "3.12"\n' in package
+    assert '          SOULRUN_TEST_INSTALLED: "1"\n' in package
     assert "python -m twine check --strict dist/*" in package
     assert "permissions:\n  contents: read\n" in workflow
 
@@ -36,19 +45,35 @@ def test_ci_checks_python_315_on_both_platforms_without_dropping_old_jobs():
     _assert_matrix((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("mutation", ["missing", "duplicate", "os", "allow_failure", "non_strict"])
-def test_ci_matrix_drift_is_rejected(mutation):
+def test_ci_parallel_runner_is_development_only_and_keeps_the_per_test_timeout():
+    meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    project = meta["project"]
+    assert "pytest-xdist>=3.8.0,<4" in project["optional-dependencies"]["dev"]
+    assert not any(dep.startswith("pytest-xdist") for dep in project["dependencies"])
+    assert meta["tool"]["pytest"]["ini_options"]["timeout"] == 300
+
+
+@pytest.mark.parametrize("mutation,old,new", [
+    ("missing", ', "3.15"', ""),
+    ("duplicate", ', "3.15"', ', "3.15", "3.15"'),
+    ("os", "[ubuntu-latest, windows-latest]", "[ubuntu-latest]"),
+    ("allow_failure", "    timeout-minutes: 40\n", "    timeout-minutes: 40\n    continue-on-error: true\n"),
+    ("non_strict", "python -m twine check --strict dist/*", "python -m twine check dist/*"),
+    ("serial_package", TEST_COMMAND, "python -m pytest -rs"),
+    ("unbounded", "'-n 3", "'-n auto"),
+    ("filter_suite", TEST_COMMAND, TEST_COMMAND + " -k smoke"),
+    ("wrong_platform", "runner.os == 'Windows'", "runner.os == 'Linux'"),
+    ("wrong_package_budget", PACKAGE_TIMEOUT, "timeout-minutes: 20"),
+    ("source_fallback", 'SOULRUN_TEST_INSTALLED: "1"', 'SOULRUN_TEST_INSTALLED: "0"'),
+    ("retained_checkout_credentials", "persist-credentials: false", "persist-credentials: true"),
+])
+def test_ci_matrix_drift_is_rejected(mutation, old, new):
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    if mutation == "missing":
-        changed = workflow.replace(', "3.15"', "", 1)
-    elif mutation == "duplicate":
-        changed = workflow.replace(', "3.15"', ', "3.15", "3.15"', 1)
-    elif mutation == "os":
-        changed = workflow.replace("[ubuntu-latest, windows-latest]", "[ubuntu-latest]", 1)
-    elif mutation == "allow_failure":
-        changed = workflow.replace("    timeout-minutes: 40\n", "    timeout-minutes: 40\n    continue-on-error: true\n", 1)
+    if mutation == "serial_package":
+        offset = workflow.rindex(old)
+        changed = workflow[:offset] + new + workflow[offset + len(old):]
     else:
-        changed = workflow.replace("python -m twine check --strict dist/*", "python -m twine check dist/*", 1)
+        changed = workflow.replace(old, new, 1)
     assert changed != workflow
     with pytest.raises(AssertionError):
         _assert_matrix(changed)

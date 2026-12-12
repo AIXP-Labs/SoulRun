@@ -473,7 +473,7 @@ def open_supply_question(cache_dir, index: dict, *, error_code: str, error_detai
         return stop_open
     lang = _lang(index)
     texts = TEXTS_Q[lang]
-    n = len(life.get(stop_state.STOPS_KEY) or []) + 1
+    n = stop_state.next_stop_number(life)
     stop_id, qid = f"s-{n}", f"supply-{n}"
     node, visit = _node_and_visit(index)
     k, total = stop_flow._step_position(index)
@@ -569,7 +569,7 @@ def open_restart_question_record(cache_dir, index: dict, *, since: str | None, r
     texts = TEXTS_Q[lang]
     supply = life.get(stop_state.SUPPLY_KEY)
     suspended = isinstance(supply, dict) and supply.get("state") in stop_state.SUPPLY_WAITING_STATES
-    n = len(life.get(stop_state.STOPS_KEY) or []) + 1
+    n = stop_state.next_stop_number(life)
     stop_id, qid = f"s-{n}", f"restart-{n}"
     wait_since = since or index.get("updated_at")
     since_dt = _parse_iso(wait_since)

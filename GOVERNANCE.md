@@ -87,6 +87,12 @@ Changes to SoulRun follow Semantic Versioning (SemVer):
 - **Minor**: backward-compatible additions
 - **Patch**: bug fixes, documentation corrections, non-normative clarifications
 
+**Migration note for SDK 1.0.2.** Do not infer cross-build compatibility from the patch number. This
+version also exposes opt-in host interfaces and tightens cancellation of unfinished runs. In particular,
+even an explicit cancellation cannot end a run owned by another or unknown engine build. Preserve the
+original environment for that run. See [upgrade and compatibility](CHANGELOG.md#102---released-2026-12-12).
+This note describes this release, not a general exemption from the policy above.
+
 The promise covers SoulRun's own surface only. What the engine makes changes with the engine version and is
 outside it:
 
@@ -157,10 +163,10 @@ does not revoke a credential, establish that remote copies disappeared or author
 Publication, deployment and service actions require the responsible operator's explicit scope; approving a
 code change or discussing a contribution is not operational authorization.
 
-During V1.0.0 release preparation the version stays fixed, but changed source, README metadata or package
+Even when a version stays fixed, changed source, README metadata or package
 bytes require their own evidence. Preserve prior artifacts and identify new ones by SHA-256; unchanged runtime
 files do not qualify new documentation or imply that an old artifact contains it. See
-[Verification Scope](docs/verification-1.0.0.md). No documentation edit authorizes publication or deployment.
+[current verification scope](README.md#soulrun-102-local-qualification). No documentation edit authorizes publication or deployment.
 
 ## Communication
 
@@ -173,4 +179,4 @@ files do not qualify new documentation or imply that an old artifact contains it
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.1. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. www.soulrun.dev

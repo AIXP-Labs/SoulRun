@@ -3,6 +3,7 @@ import copy
 import json
 import math
 import re
+from . import module_input_context
 from .run_store import sha256_bytes
 
 
@@ -26,11 +27,23 @@ def values(view):
     return copy.deepcopy(supplied)
 
 
-def attach(program,index,frame,reply):
+def attach(program,index,frame,reply,*,store=None,entry=None):
     from . import engine_core as ec
+    try:
+        projection = module_input_context.project(store,index,program,entry,frame)
+    except module_input_context.HostInputError as exc:
+        raise ec.EngineError(exc.code, str(exc), field='module_inputs') from exc
+    if not frame:
+        return
     parent = ec._catalog_entry(index,frame['parent'])
     view = ec._view_for(program,parent) if parent else None
     supplied = values(view)
+    if projection is not None:
+        if supplied is not None:
+            raise ec.EngineError('HOST_MODULE_INPUTS_CONFLICT', 'Authored literals and host-selected objects cannot claim the same input authority.',
+                                 field='module_inputs')
+        reply['input_authority']['module_inputs'], reply['frame']['module_input_source'] = projection
+        return
     if supplied is None:
         return
     target = view['module']

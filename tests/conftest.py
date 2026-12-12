@@ -1,9 +1,13 @@
 """Shared fixtures. Every test works in pytest's temporary folder; nothing is written into the repository."""
 from __future__ import annotations
 
+from base64 import urlsafe_b64encode
+from hashlib import sha256
+from importlib.metadata import distribution
 import json
 import os
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -24,6 +28,29 @@ def _package_dir() -> Path:
     except ImportError as error:
         raise pytest.UsageError("SOULRUN_TEST_INSTALLED is set, but no soulrun is installed in this interpreter") from error
     return Path(package.__file__).resolve().parent
+
+
+_ENGINE_CORE = Path("soulrun_aiap/python_tools/lib/engine_core.py")
+
+
+def assert_engine_core_origin(filename: str) -> None:
+    """Bind this fixture's native module to the selected source tree or installed wheel."""
+    package = (Path(sysconfig.get_path("purelib")) if INSTALLED else ROOT / "src") / "soulrun"
+    assert package.is_dir() and package.resolve(strict=True) == package
+    expected = package / _ENGINE_CORE
+    actual = Path(filename)
+    assert actual.is_absolute() and actual == expected and actual.resolve(strict=True) == expected
+    assert expected.is_file() and _package_dir() == package
+    if INSTALLED:
+        wheel = distribution("soulrun")
+        matches = [entry for entry in wheel.files or () if entry.as_posix() == f"soulrun/{_ENGINE_CORE.as_posix()}"]
+        assert len(matches) == 1
+        entry = matches[0]
+        assert wheel.locate_file(entry).resolve(strict=True) == expected
+        raw = actual.read_bytes()
+        pin = urlsafe_b64encode(sha256(raw).digest()).decode("ascii").rstrip("=")
+        assert entry.hash is not None and entry.hash.mode == "sha256" and entry.hash.value == pin
+        assert entry.size == len(raw)
 
 
 def pytest_report_header(config):
@@ -74,7 +101,7 @@ def make_agent(root: Path) -> Path:
 
 @pytest.fixture(autouse=True)
 def _clean_environment(monkeypatch):
-    for name in ("SOULRUN_CACHE_DIR", "SOULRUN_AGENT_DIR", "SOULRUN_INLINE_PROGRAM", "SOULRUN_SLIM_PROGRAM",
+    for name in ("SOULRUN_CACHE_DIR", "SOULRUN_MANAGED_CACHE_PARENT", "SOULRUN_AGENT_DIR", "SOULRUN_INLINE_PROGRAM", "SOULRUN_SLIM_PROGRAM",
                  "SOULBOT_RESUME_INTERRUPTED_RUNS", "CACHE_NUM", "SOULBOT_SUPPLY_WAIT_MAX_SECONDS", "SOULBOT_HOST_REPORT_WAIT_S"):
         monkeypatch.delenv(name, raising=False)          # the engine's own settings too: no test depends on this machine's
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
@@ -104,6 +131,6 @@ def subprocess_env() -> dict:
         env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    for name in ("SOULRUN_CACHE_DIR", "SOULRUN_AGENT_DIR", "SOULRUN_INLINE_PROGRAM", "SOULRUN_SLIM_PROGRAM"):
+    for name in ("SOULRUN_CACHE_DIR", "SOULRUN_MANAGED_CACHE_PARENT", "SOULRUN_AGENT_DIR", "SOULRUN_INLINE_PROGRAM", "SOULRUN_SLIM_PROGRAM"):
         env.pop(name, None)
     return env

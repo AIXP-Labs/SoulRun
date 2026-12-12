@@ -54,7 +54,7 @@ def test_optional_extras_are_not_runtime_dependencies(checker, tmp_path):
     extras = "Provides-Extra: dev\nRequires-Dist: pytest<10,>=8; extra == 'dev'\n"
     assert checker.check_wheel(make_wheel(tmp_path, metadata=extras)) == []
     problems = checker.check_wheel(make_wheel(tmp_path, metadata=extras + "Requires-Dist: requests>=2\n"))
-    assert len(problems) == 1 and "runtime dependency" in problems[0] and "requests" in problems[0]
+    assert problems == ["the wheel declares a runtime dependency; SoulRun must have none"]
 
 
 def test_engine_files_that_are_extra_missing_or_changed_are_each_reported(checker, tmp_path):
@@ -152,9 +152,9 @@ def test_a_credential_anywhere_in_a_package_is_reported(checker, tmp_path):
     utf16 = ("saved to C:" + "\\" + "Users" + "\\" + "someone").encode("utf-16")
     problems = _listed(checker.check_wheel(make_wheel(tmp_path, extra={"soulrun/leak_demo.py": f"TOKEN = '{token}'\n",
                                                                "soulrun/notes.txt": utf16})))
-    path = "C:" + "\\" + "Users" + "\\" + "someone"
     assert sorted(problems) == ["credential (GitHub token) in soulrun-0-py3-none-any.whl:soulrun/leak_demo.py",
-                                f"home-folder path in soulrun-0-py3-none-any.whl:soulrun/notes.txt: {path}"]
+                                "home-folder path in soulrun-0-py3-none-any.whl:soulrun/notes.txt"]
+    assert "someone" not in repr(problems) and token not in repr(problems)
 
 
 def test_personal_traces_are_reported(checker, tmp_path, monkeypatch):
@@ -172,7 +172,8 @@ def test_personal_traces_are_reported(checker, tmp_path, monkeypatch):
     })))
     assert len(problems) == 4
     assert sum("home-folder path" in p for p in problems) == 2
-    assert sum("e-mail address" in p and address in p for p in problems) == 1
+    assert sum("e-mail address" in p and "c.txt" in p for p in problems) == 1
+    assert address not in repr(problems) and "someone" not in repr(problems)
     hit = [p for p in problems if "SOULRUN_PRIVACY_WORDS" in p]
     assert len(hit) == 1 and "d.txt" in hit[0] and "quagga" not in hit[0].lower()      # the word itself is not echoed
 
@@ -202,6 +203,62 @@ def test_a_source_archive_that_records_who_built_it_is_reported(checker, tmp_pat
     plain = checker.check_sdist(archive("plain.tar.gz", ""))
     assert any("user/group name" in p for p in named) and not any("user/group name" in p for p in plain)
     assert any(p == "missing from the source archive: LICENSE" for p in plain)
+
+
+def test_source_archive_rejects_local_inputs_even_inside_included_directories(checker, tmp_path):
+    path = tmp_path / "soulrun-0.tar.gz"
+    entries = {
+        "tools/.npmrc": b"; synthetic\n",
+        "examples/.docker/config.json": b"{}",
+        "docs/.config/gcloud/configurations/current": b"synthetic",
+        "docs/.config/gh/hosts.yml": b"synthetic",
+        "tests/service-account.json": b"{}",
+        "tests/application_default_credentials.json": b"{}",
+        "tests/JUnit-Windows.XML": b"named report",
+        "tests/pytest-report.xml": b"named report",
+        "docs/.private-evidence/plain.txt": b"synthetic",
+        "tests/output.txt": (b'<?xml version="1.0"?>\n<!-- synthetic -->\n<'
+                             + b'testsuites><' + b'testsuite hostname="synthetic-host"/></testsuites>'),
+        "tests/data.bin": b"SQLite format 3\0synthetic record",
+        "examples/.docker.example/config.json": b"{}",
+        "examples/service-account.json.example": b"{}",
+        "tests/public.xml": b'<testdata><' + b'testsuite label="synthetic"/></testdata>',
+        "tests/not-a-db.sqlite3": b"synthetic text",
+    }
+    with tarfile.open(path, "w:gz") as tar:
+        for name, raw in entries.items():
+            item = tarfile.TarInfo("soulrun-0/" + name)
+            item.size = len(raw)
+            tar.addfile(item, io.BytesIO(raw))
+    findings = [p for p in checker.check_sdist(path) if not p.startswith("missing from the source archive:")]
+    assert len(findings) == 8
+    assert sum("secrets file" in p for p in findings) == 5
+    assert any("private or local-configuration folder" in p for p in findings)
+    assert any("raw JUnit report" in p and "output.txt" in p for p in findings)
+    assert any("SQLite database" in p and "data.bin" in p for p in findings)
+    assert not any("synthetic-host" in p for p in findings)
+
+
+def test_sensitive_values_in_a_member_name_are_not_echoed(checker, tmp_path):
+    address = "someone" + "@" + "mail.example.org"
+    wheel = make_wheel(tmp_path, extra={f"soulrun/{address}.txt": address.encode()})
+    with zipfile.ZipFile(wheel) as archive:
+        entry = len(archive.infolist())
+    result = checker.check_wheel(wheel)
+    assert result == [f"the wheel contains a private member name at entry {entry}"]
+    assert all(address not in p for p in result)
+
+
+def test_url_credentials_and_personal_sid_are_refused_without_raw_values(checker, tmp_path):
+    url = "https://" + "synthetic-user" + ":" + "synthetic-pass" + "@" + "localhost/path"
+    sid = "S-1-5-" + "21-123-456-789-1000"
+    wheel = make_wheel(tmp_path, extra={"soulrun/notes.txt": url + "\n" + sid})
+    problems = _listed(checker.check_wheel(wheel))
+    assert problems == [
+        "URL user information in soulrun-0-py3-none-any.whl:soulrun/notes.txt",
+        "personal SID in soulrun-0-py3-none-any.whl:soulrun/notes.txt",
+    ]
+    assert not any("synthetic-pass" in item or sid in item for item in problems)
 
 
 def test_the_packages_in_dist_pass_when_they_were_built(checker, soulrun):

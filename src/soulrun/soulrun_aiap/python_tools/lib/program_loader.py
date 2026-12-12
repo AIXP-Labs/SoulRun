@@ -11,11 +11,13 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 
-from . import aiap_md, aisop_parse, program_binding
+from . import aiap_md, aisp_entry as native_aisp, aisop_parse, program_binding
 
 SUPPORTED_PROTOCOL = "AIAP V1.0.0"
+E3_AIAP_PROTOCOL = "AIAP V1.1.0"
 # AIAP §17.3: the default recursion limit of 3 applies to CROSS-PROGRAM invocations (one AIAP package running
 # another, Pattern D/F, deferred to P7). Module sub-graphs inside one program are unlimited (doc 05 §0/§4.2).
 MAX_RECURSION_DEPTH = 3
@@ -37,12 +39,50 @@ class ProgramError(ValueError):
         self.code, self.detail = code, detail
 
 
+def _validate_security_metadata(fields):
+    def reject(field):
+        raise ProgramError("PROGRAM_INVALID", f"AIAP.md: invalid {field}")
+
+    for name in ("permissions", "runtime"):
+        if name in fields and not isinstance(fields[name], dict):
+            reject(name)
+
+    trust = fields.get("trust_level")
+    if "trust_level" in fields and aiap_md.normalize_trust_level(trust) is None:
+        reject("trust_level")
+
+    permissions = fields.get("permissions", {})
+    for name in ("shell", "network", "code_execution", "file_system"):
+        if name not in permissions:
+            continue
+        value = permissions[name]
+        # The legacy scalar boolean remains a supported declaration on these doors.
+        if name != "file_system" and type(value) is bool:
+            continue
+        if not isinstance(value, dict):
+            reject(f"permissions.{name}")
+        if "allowed" in value and type(value["allowed"]) is not bool:
+            reject(f"permissions.{name}.allowed")
+        if name == "file_system" and "operations" in value:
+            ops = value["operations"]
+            if not isinstance(ops, list) or any(not isinstance(item, str) for item in ops):
+                reject("permissions.file_system.operations")
+
+    runtime = fields.get("runtime", {})
+    if "timeout_seconds" in runtime:
+        seconds = runtime["timeout_seconds"]
+        if type(seconds) not in (int, float) or not 0 < seconds < float("inf"):
+            reject("runtime.timeout_seconds")
+
+
 @dataclass
 class ProgramDoc:
     name: str
     doc: dict
     tasks: dict = field(default_factory=dict)      # task name -> parsed graph
     functions: dict = field(default_factory=dict)  # node name -> function body
+    source_sha256: str | None = None
+    requires_e3: bool = False
 
     @property
     def system(self) -> dict:
@@ -62,6 +102,11 @@ class Program:
     frontmatter: dict                # AIAP.md frontmatter or {}
     has_aiap_md: bool
     runtime_loading_mode: str | None = None
+    aisp_entry: native_aisp.AispEntry | None = None
+    unparsed_documents: dict = field(default_factory=dict)
+    bound_filenames: frozenset[str] = field(default_factory=frozenset)
+    initially_unreadable: dict = field(default_factory=dict)
+    startup_binding: dict | None = None
 
     @property
     def entry(self) -> ProgramDoc:
@@ -86,6 +131,14 @@ class Program:
     def permissions(self) -> dict | None:
         p = self.frontmatter.get("permissions")
         return p if isinstance(p, dict) else None
+
+    @property
+    def permits_e3_create(self) -> bool:
+        fs = (self.permissions or {}).get("file_system")
+        operations = fs.get("operations") if isinstance(fs, dict) else None
+        return (self.frontmatter.get("protocol") == E3_AIAP_PROTOCOL
+                and type(operations) is list and "create" in operations
+                and fs.get("scope") == "<working folder>/ledger/")
 
     @property
     def runtime(self) -> dict | None:
@@ -131,7 +184,24 @@ def _read_json(path: Path):
         return None, f"invalid JSON: {exc}"
 
 
-def load_program(entry_path: str | Path, entry_file: str | None = None, *, binding: dict | None = None) -> Program:
+def _requires_e3(document: ProgramDoc) -> bool:
+    for fn in document.functions.values():
+        if not isinstance(fn, dict):
+            continue
+        for key, text in fn.items():
+            if not (isinstance(text, str) and aisop_parse.E3_SYS_CALL in text and aisop_parse.STEP_KEY_RE.fullmatch(key)):
+                continue
+            try:
+                step = aisop_parse.describe_step(key, text, document.system.get("protocol"))
+            except aisop_parse.AisopFormatError:
+                continue  # The loader's standard analysis reports malformed steps.
+            if (step.get("sys") or {}).get("name") == aisop_parse.E3_SYS_CALL:
+                return True
+    return False
+
+
+def load_program(entry_path: str | Path, entry_file: str | None = None, *,
+                 binding: dict | None = None, capture_initial: bool = False) -> Program:
     """entry_path may be the program directory or its entry .aisop.json file."""
     path = Path(entry_path)
     if path.is_file():
@@ -139,9 +209,15 @@ def load_program(entry_path: str | Path, entry_file: str | None = None, *, bindi
         directory = path.parent
     else:
         directory = path
-    raw_files, read_errors = program_binding.read_files(directory)
+    initial_entry = entry_file
+    if initial_entry is None and capture_initial:
+        initial_entry = next((name for name in ENTRY_CANDIDATES if (directory / name).is_file()), None)
+    raw_files, read_errors, blocked = program_binding.observe_run(
+        directory, initial_entry,
+        inspect_blocked=capture_initial or isinstance(binding, dict) and 'initial_unreadable' in binding)
     if binding is not None:
-        changes = program_binding.differences(binding, program_binding.identity(directory, entry_file, raw_files, read_errors))
+        observed = program_binding.identity(directory, entry_file, raw_files, read_errors, blocked)
+        changes = program_binding.differences(binding, observed)
         if changes:
             error = ProgramError('PROGRAM_DRIFT_DETECTED', 'program bytes differ from the run binding; no new rules may execute')
             error.changes = changes
@@ -150,7 +226,7 @@ def load_program(entry_path: str | Path, entry_file: str | None = None, *, bindi
         raise ProgramError("PROGRAM_INVALID", f"not a directory: {directory}")
     if read_errors:
         raise ProgramError('PROGRAM_UNREADABLE', str(read_errors))
-    docs, skipped = {}, []
+    docs, skipped, unparsed = {}, [], {}
     for name, raw in sorted(raw_files.items()):
         if not name.endswith('.aisop.json'):
             continue
@@ -159,20 +235,24 @@ def load_program(entry_path: str | Path, entry_file: str | None = None, *, bindi
             data = json.loads(raw.decode('utf-8-sig'))
         except (ValueError, UnicodeError) as exc:
             skipped.append({"file": name, "reason": f'invalid JSON: {exc}'})
+            unparsed[name] = ("EXTERNAL_JSON_INVALID", sha256(raw).hexdigest())
             continue
         try:
             parsed = aisop_parse.parse_aisop_document(data)
         except aisop_parse.AisopFormatError as exc:
             skipped.append({"file": file.name, "reason": str(exc)})
+            unparsed[name] = ("EXTERNAL_DOCUMENT_INVALID", sha256(raw).hexdigest())
             continue
-        pd = ProgramDoc(name=file.name, doc=parsed)
-        for tname, body in (parsed["user"].get("aisop") or {}).items():
+        pd = ProgramDoc(name=file.name, doc=parsed, source_sha256=sha256(raw).hexdigest())
+        tasks = parsed["user"].get("aisop")
+        for tname, body in (tasks.items() if isinstance(tasks, dict) else ()):
             try:
                 pd.tasks[tname] = aisop_parse.parse_task(body)
             except aisop_parse.AisopFormatError:
                 continue
         fns = parsed["user"].get("functions")
         pd.functions = fns if isinstance(fns, dict) else {}
+        pd.requires_e3 = _requires_e3(pd)
         docs[file.name] = pd
     if entry_file is None:
         entry_file = next((n for n in ENTRY_CANDIDATES if n in docs), None)
@@ -185,10 +265,20 @@ def load_program(entry_path: str | Path, entry_file: str | None = None, *, bindi
     if 'AIAP.md' in raw_files:
         has_md = True
         try:
-            fm, _ = aiap_md.parse_frontmatter(raw_files['AIAP.md'].decode('utf-8-sig'))
-        except (aiap_md.FrontmatterError, UnicodeError):
-            fm = {"__unparseable__": True}
-    return Program(dir=directory, entry_file=entry_file, docs=docs, skipped=skipped, frontmatter=fm, has_aiap_md=has_md)
+            fm, _ = aiap_md.parse_frontmatter(raw_files['AIAP.md'].decode('utf-8-sig'), security=True)
+        except (ValueError, RecursionError) as exc:
+            raise ProgramError("PROGRAM_INVALID", "AIAP.md frontmatter could not be parsed") from exc
+        _validate_security_metadata(fm)
+    try:
+        qualification = native_aisp.qualify(raw_files[entry_file], entry_file, docs[entry_file].doc)
+    except native_aisp.AispEntryError as exc:
+        raise ProgramError("AISP_ENTRY_INVALID", str(exc)) from exc
+    return Program(dir=directory, entry_file=entry_file, docs=docs, skipped=skipped,
+                   frontmatter=fm, has_aiap_md=has_md, aisp_entry=qualification,
+                   unparsed_documents=unparsed, bound_filenames=frozenset(raw_files.keys() | blocked.keys()),
+                   initially_unreadable=blocked,
+                   startup_binding=program_binding.identity(directory, entry_file, raw_files, read_errors, blocked)
+                   if capture_initial else None)
 
 
 def registry_snapshot(registry_root: str | Path) -> list[dict]:
@@ -277,6 +367,157 @@ def module_target(program: Program, doc_name: str, task: str, node: str) -> str 
     return None
 
 
+def _unresolved_native_call(program, document, target, module, steps):
+    """Classify only a portable, whole RUN against the bound local program files."""
+    if (program.aisp_entry is not None or document.system.get("protocol") != "AISOP V1.0.0"
+            or not target or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", target)
+            or (module and module.get("entry_node"))):
+        return None
+    call_steps = [step for step in steps if step.get("sub_task")]
+    if len(call_steps) != 1 or call_steps[0]["text"].strip() != f"RUN aisop.{target}":
+        return None
+    local = document.user.get("aisop")
+    if isinstance(local, dict) and target in local:
+        return None
+    name = f"{target}.aisop.json"
+    if name in program.initially_unreadable:
+        return dict(target=target, call_step=call_steps[0]["key"], document=name, task="main",
+                    diagnostic="EXTERNAL_TARGET_INITIALLY_UNREADABLE", source_sha256=None,
+                    unreadable_identity=program.initially_unreadable[name])
+    found = program.docs.get(name)
+    if found:
+        diagnostic, digest = "EXTERNAL_MAIN_INVALID", found.source_sha256
+    elif name in program.unparsed_documents:
+        diagnostic, digest = program.unparsed_documents[name]
+    else:
+        # The existing resolver keys by exact name. A differently cased file
+        # may name the same path on Windows, so it cannot prove absence.
+        if any(item.casefold() == name.casefold() for item in program.bound_filenames):
+            return None
+        diagnostic, digest = "EXTERNAL_TARGET_ABSENT", None
+    return dict(target=target, call_step=call_steps[0]["key"], document=name, task="main",
+                diagnostic=diagnostic, source_sha256=digest)
+
+
+_NAMED_EXTERNAL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*\.aisop\.json)::(task_[A-Za-z0-9_]+)")
+
+
+def exact_named_external_step(step, target):
+    """Recognize the existing, standalone SoulRun named-selector spelling."""
+    return (_NAMED_EXTERNAL.fullmatch(target) is not None and step.get("delegate_file") == target
+            and step["text"].strip() == f"Delegate to {target}")
+
+
+def _named_external_failure(program, document, node, target, steps=None):
+    """Admit only a reached, bound named task without adding portable syntax."""
+    address = _NAMED_EXTERNAL.fullmatch(target or "")
+    mode = program.execution_loading_mode
+    if (not address or program.aisp_entry is not None or mode not in ("normal", "node")
+            or (mode == "node" and (program.loading_mode != "node" or document is not program.entry))
+            or document.system.get("protocol") != "AISOP V1.0.0"):
+        return None
+    filename, task = address.groups()
+    if mode == "node":
+        preferred = program.docs.get(f"{filename}.aisop.json")
+        if preferred and "main" in preferred.tasks:
+            return None  # The existing resolver visits this candidate before the literal filename.
+    external = program.docs.get(filename)
+    if (not external or external is document or "main" not in external.tasks
+            or external.system.get("protocol") != "AISOP V1.0.0"):
+        return None
+    if steps is None:
+        function = document.functions.get(node)
+        try:
+            steps = aisop_parse.describe_function(node, function, document.system.get("protocol"))["steps"]
+        except aisop_parse.AisopFormatError:
+            return None  # The standard analysis records malformed caller steps.
+    calls = [step for step in steps if step.get("delegate_file") or step.get("sub_task") or step.get("bound_sub_task")]
+    if len(calls) != 1 or not exact_named_external_step(calls[0], target):
+        return None
+
+    if task in external.tasks["main"]["nodes"]:
+        return None  # Keep the documented main-node override, even with a same-named task.
+    if task not in external.user["aisop"]:
+        diagnostic = "EXTERNAL_TASK_ABSENT"
+    else:
+        problems = aisop_parse.validate_document(external.doc)
+        diagnostic = next((problem for problem in problems
+                           if problem not in SOFT_STRUCTURE_PROBLEMS
+                           and (not problem.startswith("TASK_") or problem.partition(":")[2] == task)), None)
+        if "LOADING_MODE_TYPE_INVALID" in problems:
+            diagnostic = "LOADING_MODE_TYPE_INVALID"
+        if diagnostic is None and (task not in external.tasks or not aisop_parse.entry_nodes(external.tasks[task])):
+            diagnostic = "EXTERNAL_TASK_INVALID"
+        if diagnostic is None:
+            return None
+    return dict(target=target, call_step=calls[0]["key"], document=filename, task=task,
+                diagnostic=diagnostic, source_sha256=external.source_sha256)
+
+
+def _unsupported_known_unreadable_call(program, document, target, module, steps, unresolved):
+    """Prevent a legacy or mixed reference from becoming plain work after read quarantine."""
+    if not program.initially_unreadable:
+        return False
+    names = {name.casefold() for name in program.initially_unreadable}
+    references = {target} if target else set()
+    for step in steps:
+        references.update(item for item in (step.get("sub_task"), step.get("delegate_file")) if item)
+    for reference in sorted(references):
+        name = reference.partition("::")[0]
+        if not name.endswith(".aisop.json"):
+            name += ".aisop.json"
+        if name.casefold() not in names or reference in document.tasks:
+            continue
+        if reference == target and module and module.get("entry_node"):
+            continue
+        if (unresolved and reference == target
+                and unresolved["diagnostic"] == "EXTERNAL_TARGET_INITIALLY_UNREADABLE"):
+            continue
+        return True
+    return False
+
+
+def bound_module(program: Program, doc_name: str, task: str, node: str, steps=None) -> dict | None:
+    """Resolve one authored canonical AISP bound RUN without adopting eager legacy delegation."""
+    if program.aisp_entry is None:
+        return None
+    document = program.docs[doc_name]
+    if steps is None:
+        fn = document.functions.get(node)
+        if not isinstance(fn, dict):
+            return None
+        steps = aisop_parse.describe_function(node, fn, document.system.get('protocol'))['steps']
+    calls = [(step['key'], step['bound_sub_task']) for step in steps if step.get('bound_sub_task')]
+    for step in steps:
+        text = step['text']
+        if (isinstance(text, str) and '->' in text and not step.get('bound_sub_task')
+                and re.match(r'^[\s\ufeff]*RUN\s+aisop[.\[]', text)):
+            raise ProgramError('BOUND_RUN_SYNTAX', f'{doc_name}:{node}:{step["key"]}: expected a whole bound RUN step')
+    if not calls:
+        return None
+    if len(calls) != 1 or any(step.get('sub_task') or step.get('delegate_file') for step in steps):
+        raise ProgramError('BOUND_RUN_ORDER_UNSUPPORTED', f'{doc_name}:{node}: requires one explicit bound RUN per occurrence')
+    step, call = calls[0]
+    target = call['target']
+    authored_graphs = document.user.get('aisop') or {}
+    invalid_local = isinstance(authored_graphs, dict) and target in authored_graphs and target not in document.tasks
+    module = resolve_module(program, doc_name, target) if target != 'main' and not invalid_local else None
+    if not module or not module.get('entry_node'):
+        raise ProgramError('BOUND_RUN_TARGET_INVALID', f'{doc_name}:{node}:{step}: cannot resolve {target!r} to a callable subgraph')
+    label = document.tasks[task]['nodes'][node].get('delegate_to')
+    if label and resolve_module(program, doc_name, label) != module:
+        raise ProgramError('BOUND_RUN_ORDER_UNSUPPORTED', f'{doc_name}:{node}: bound RUN and node delegation target differ')
+    selected = program.docs[module['doc']]
+    graph = selected.tasks[module['task']]
+    terminals = {key: bool(aisop_parse.split_function(selected.functions[key])['steps'])
+                 if isinstance(selected.functions.get(key), dict) else False
+                 for key, kind in graph['node_types'].items() if kind == 'end'}
+    if not terminals or not selected.source_sha256:
+        raise ProgramError('BOUND_RUN_TARGET_INVALID', f'{doc_name}:{node}:{step}: callable subgraph needs a pinned source and a terminal')
+    return dict(module, target=target, bound_call=dict(step=step, receiver=call['store'],
+                source_sha256=selected.source_sha256, terminals=terminals))
+
+
 def delegate_closure(program: Program) -> dict:
     """Task-level module graph over all documents (R-16). Keys are 'doc:task'.
 
@@ -285,13 +526,26 @@ def delegate_closure(program: Program) -> dict:
     for cross-program calls (P7)."""
     edges: dict[str, set[str]] = {}
     unresolved: set[str] = set()
+    bound_edges = set()
     for dname, pd in program.docs.items():
         for tname, parsed in pd.tasks.items():
             key = f"{dname}:{tname}"
             targets: set[str] = set()
             for node in parsed["nodes"]:
+                try:
+                    bound = bound_module(program, dname, tname, node)
+                except (ProgramError, aisop_parse.AisopFormatError):
+                    bound = None  # analyze reports the exact invalid occurrence.
+                if bound:
+                    destination = f"{bound['doc']}:{bound['task']}"
+                    targets.add(destination)
+                    bound_edges.add((key, destination))
+                    continue
                 target = module_target(program, dname, tname, node)
                 if not target:
+                    continue
+                if _named_external_failure(program, pd, node, target):
+                    unresolved.add(f"{dname}:{node} -> {target}")
                     continue
                 resolved = resolve_module(program, dname, target)
                 if resolved is None:
@@ -313,11 +567,31 @@ def delegate_closure(program: Program) -> dict:
     root = f"{program.entry_file}:main"
     if root in edges:
         dfs(root, [])
-    return {"edges": {k: sorted(v) for k, v in edges.items()}, "max_depth": max_depth,
-            "cycles": cycles, "unresolved_targets": sorted(unresolved)}
+    result = {"edges": {k: sorted(v) for k, v in edges.items()}, "max_depth": max_depth,
+              "cycles": cycles, "unresolved_targets": sorted(unresolved)}
+    if bound_edges:
+        result['bound_cycles'] = [cycle for cycle in cycles if any(edge in bound_edges for edge in zip(cycle, cycle[1:]))]
+    return result
 
 
-def analyze(program: Program, supported_protocol: str = SUPPORTED_PROTOCOL) -> dict:
+def _first_use_confirmation_scope(program, document, function):
+    runtime = program.frontmatter.get("runtime")
+    if not isinstance(function, dict):
+        return False
+    declaration = aisop_parse.split_function(function)
+    reserved = declaration["reserved"]
+    return (not declaration["unsupported_reserved"] and reserved.get("execute_mode", "inline") == "inline"
+            and "retry_policy" not in reserved and document is not program.entry and not program.aisp_entry
+            and not any(item.requires_e3 for item in program.docs.values())
+            and program.loading_mode == program.execution_loading_mode
+            and program.execution_loading_mode in ("normal", "node")
+            and document.system.get("protocol") == program.entry.system.get("protocol") == "AISOP V1.0.0"
+            and not (isinstance(runtime, dict) and "host_guarded_confirmation" in runtime))
+
+
+def analyze(program: Program, supported_protocol: str = SUPPORTED_PROTOCOL, *, e3_admitted: bool = False,
+            defer_external_confirmation_syntax: bool = False, isolated_map_driver: str | None = None) -> dict:
+    # Retain the keyword for callers; this build does not admit E3.
     findings: list[dict] = []
     entry = program.entry
     declared_dispatch = entry.system.get('dispatch_requirements')
@@ -337,7 +611,9 @@ def analyze(program: Program, supported_protocol: str = SUPPORTED_PROTOCOL) -> d
     fatal = [p for p in problems if p not in SOFT_STRUCTURE_PROBLEMS]
     if fatal:
         findings.append({"code": "PROGRAM_INVALID", "severity": "FATAL", "detail": f"{program.entry_file}: {fatal}"})
-    variant = aisop_parse.instruction_variant(entry.user.get("instruction"))
+    # The graph uses the common entry; the authored AISP directive and contract stay in the user layer.
+    graph_instruction = aisop_parse.INSTRUCTION_CORE if program.aisp_entry is not None else entry.user.get("instruction")
+    variant = aisop_parse.instruction_variant(graph_instruction)
     if variant == "invalid":
         findings.append({"code": "PROGRAM_INVALID", "severity": "FATAL", "detail": "instruction lacks 'RUN aisop.main' (I-04)"})
     elif variant != "aiap_canonical":
@@ -347,8 +623,6 @@ def analyze(program: Program, supported_protocol: str = SUPPORTED_PROTOCOL) -> d
     fm = program.frontmatter
     if not program.has_aiap_md:
         findings.append({"code": "AIAP_MD_ABSENT", "severity": "INFO", "detail": "no AIAP.md; trust defaults to T3, permissions undeclared (I-11)"})
-    elif fm.get("__unparseable__"):
-        findings.append({"code": "AIAP_MD_UNPARSEABLE", "severity": "WARN", "detail": "AIAP.md frontmatter could not be parsed; treated as absent"})
     mpv = fm.get("min_protocol_version")
     if mpv and _protocol_version(mpv) > _protocol_version(supported_protocol):
         findings.append({"code": "PROTOCOL_VERSION_UNSUPPORTED", "severity": "FATAL", "detail": f"min_protocol_version {mpv} > executor {supported_protocol}"})
@@ -390,11 +664,15 @@ def analyze(program: Program, supported_protocol: str = SUPPORTED_PROTOCOL) -> d
         counts["functions"] += len(pd.functions)
         for name, fn in pd.functions.items():
             try:
-                desc = aisop_parse.describe_function(name, fn)
+                desc = aisop_parse.describe_function(name, fn, pd.system.get("protocol"))
             except aisop_parse.AisopFormatError as exc:
-                findings.append({"code": "HUMAN_IO_CALL_INVALID", "severity": "FATAL", "detail": f"{fname}:{name}: {exc}"})
+                deferred = defer_external_confirmation_syntax and _first_use_confirmation_scope(program, pd, fn)
+                findings.append({"code": "HUMAN_IO_CALL_INVALID", "severity": "WARN" if deferred else "FATAL",
+                                 "detail": f"{fname}:{name}: {exc}"})
                 continue
             for key in desc["unsupported_reserved"]:
+                if key == "map" and name == isolated_map_driver and fname == program.entry_file:
+                    continue
                 findings.append({"code": "UNSUPPORTED_RESERVED_KEY", "severity": "FATAL", "detail": f"{fname}:{name} uses {key} (R-14)"})
             from . import bounded_retry
             retry_error = bounded_retry.policy_error(desc['reserved'], name)
@@ -422,20 +700,39 @@ def analyze(program: Program, supported_protocol: str = SUPPORTED_PROTOCOL) -> d
                 sysc = step["sys"]
                 if sysc:
                     counts["sys_calls"][sysc["name"]] = counts["sys_calls"].get(sysc["name"], 0) + 1
-                    if not sysc["valid"]:
-                        findings.append({"code": "SYS_CALL_UNKNOWN", "severity": "WARN", "detail": f"{fname}:{name}:{step['key']} {sysc['name']}"})
+                    if sysc["name"] == aisop_parse.E3_SYS_CALL:
+                        failure = next((code for condition, code in (
+                            (pd.system.get("protocol") != aisop_parse.E3_PROTOCOL, "E3_PROTOCOL_UNSUPPORTED"),
+                            (not sysc["valid"], "E3_CALL_INVALID"),
+                            (not program.permits_e3_create, "E3_PERMISSION_REQUIRED"),
+                        ) if condition), "E3_CAPABILITY_UNAVAILABLE")
+                        findings.append({"code": failure, "severity": "FATAL",
+                                         "detail": f"{fname}:{name}:{step['key']} cannot dispatch {aisop_parse.E3_SYS_CALL}"})
+                    elif not sysc["valid"]:
+                        findings.append({"code": "SYS_CALL_UNKNOWN", "severity": "WARN",
+                                         "detail": f"{fname}:{name}:{step['key']} {sysc['name']}"})
             for gate in desc["gate_sources"]:
                 counts["gate_sources"][gate["source"]] += 1
                 gates_detail.append({"file": fname, "function": name, **gate})
+            for tname, graph in pd.tasks.items():
+                if name not in graph['nodes']:
+                    continue
+                try:
+                    bound_module(program, fname, tname, name, desc['steps'])
+                except ProgramError as exc:
+                    findings.append({'code': exc.code, 'severity': 'FATAL', 'detail': exc.detail})
     counts["odd_step_keys"] = sorted(set(counts["odd_step_keys"]))
 
     closure = delegate_closure(program)
     for cyc in closure["cycles"]:
+        if cyc in closure.get('bound_cycles', ()):
+            findings.append({'code': 'BOUND_RUN_CYCLE', 'severity': 'FATAL', 'detail': ' -> '.join(cyc)})
+            continue
         findings.append({"code": "CIRCULAR_DEPENDENCY", "severity": "WARN",
                          "detail": " -> ".join(cyc) + " (module cycle inside one program: allowed, terminates through the graph's decision nodes)"})
     if closure["unresolved_targets"]:
         findings.append({"code": "MODULE_TARGET_UNRESOLVED", "severity": "WARN",
-                         "detail": f"module targets without a sub-graph in this program: {closure['unresolved_targets']} (executed as plain nodes)"})
+                         "detail": f"module targets without a sub-graph in this program: {closure['unresolved_targets']} (check call form and runtime target)"})
 
     return {"findings": findings, "fatal_count": sum(1 for f in findings if f["severity"] == "FATAL"),
             "trust_level": trust, "counts": counts, "multi_candidates": multi_candidates,
@@ -490,7 +787,8 @@ def sub_entry(parent_id: str, depth: int, doc: str, task: str, ns: str, node: st
             "task": task, "doc": doc, "node": node}
 
 
-def node_view(program: Program, node: str, task: str = "main", doc_name: str | None = None) -> dict:
+def node_view(program: Program, node: str, task: str = "main", doc_name: str | None = None, *,
+              observe_external_confirmation_syntax: bool = False) -> dict:
     """Everything next-node needs about one program node: classified steps, reserved keys,
     extra keys, gate sources, topology (I-02 candidates, branches, error target, predecessors),
     and the module sub-graph the node opens (doc 05 §4.1), if any."""
@@ -499,14 +797,42 @@ def node_view(program: Program, node: str, task: str = "main", doc_name: str | N
     if parsed is None or node not in parsed["nodes"]:
         raise ProgramError("NODE_UNKNOWN", f"{node!r} not in task {task!r} of {pd.name}")
     fn = pd.functions.get(node)
+    use_failure = None
     try:
-        described = aisop_parse.describe_function(node, fn if isinstance(fn, dict) else {})
+        described = aisop_parse.describe_function(node, fn if isinstance(fn, dict) else {}, pd.system.get("protocol"))
     except aisop_parse.AisopFormatError as exc:
-        raise ProgramError("PROGRAM_INVALID", f"{pd.name}:{node}: {exc}") from exc
+        if not observe_external_confirmation_syntax or not _first_use_confirmation_scope(program, pd, fn):
+            raise ProgramError("PROGRAM_INVALID", f"{pd.name}:{node}: {exc}") from exc
+        use_failure = {"diagnostic":"HUMAN_IO_CALL_INVALID", "document":pd.name,
+                       "source_sha256":pd.source_sha256, "task":task, "node":node, "detail":str(exc)}
+        described = aisop_parse.describe_function(node, {}, pd.system.get("protocol"))
     nd = parsed["nodes"][node]
     preds = aisop_parse.predecessors(parsed).get(node, [])
-    target = module_target(program, pd.name, task, node)
-    module = resolve_module(program, pd.name, target) if target else None
+    module = None if use_failure else bound_module(program, pd.name, task, node, described['steps'])
+    target = None if use_failure else (module['target'] if module else module_target(program, pd.name, task, node))
+    named_failure = _named_external_failure(program, pd, node, target, described["steps"])
+    if not module and target and not named_failure:
+        module = resolve_module(program, pd.name, target)
+    nested = program.frontmatter.get("sub_aiaps")
+    nested_names = {
+        child["name"] for child in nested
+        if isinstance(child, dict) and isinstance(child.get("name"), str)
+    } if isinstance(nested, list) else set()
+    nested_unavailable = None
+    if nested_names:
+        references = [target]
+        for step in described["steps"]:
+            call = step.get("bound_sub_task")
+            references.append(call["target"] if call else step["sub_task"])
+        for reference in dict.fromkeys(references):
+            if reference not in nested_names:
+                continue
+            resolved = module if reference == target else resolve_module(program, pd.name, reference)
+            if not resolved or not resolved.get("entry_node"):
+                nested_unavailable = reference
+                break
+    unresolved = named_failure or _unresolved_native_call(program, pd, target, module, described["steps"])
+    unsupported = _unsupported_known_unreadable_call(program, pd, target, module, described["steps"], unresolved)
     return {
         "node": node, "task": task, "file": pd.name,
         "type": parsed["node_types"].get(node), "label": parsed["node_labels"].get(node),
@@ -515,10 +841,14 @@ def node_view(program: Program, node: str, task: str = "main", doc_name: str | N
         "unsupported_reserved": described["unsupported_reserved"],
         "module": dict(module, target=target) if module else None,
         "module_unresolved": target if (target and module is None) else None,
+        "unresolved_native_call": unresolved,
+        "known_unreadable_call_unavailable": unsupported,
+        "nested_module_unavailable": nested_unavailable,
+        **({"external_confirmation_syntax_failure": use_failure} if use_failure else {}),
         "topology": {
             "next_candidates": list(nd.get("next", [])),
             "branches": dict(nd.get("branches", {})),
-            "error_target": nd.get("error"),
+            "error_target": None if use_failure else nd.get("error"),
             "delegate_to": nd.get("delegate_to"),
             "is_end": parsed["node_types"].get(node) == "end",
             "predecessors": preds,

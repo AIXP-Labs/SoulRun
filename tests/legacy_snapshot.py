@@ -15,10 +15,19 @@ ARCHIVE = ROOT / 'tests/data/precanonical.json'
 EXPECTED = '8df01feae1aa031dc5dae8e60f735ff5639e65563eb3f5d2c4b2ee0ae65fcf24'
 
 
-def unpack(target: Path, prefix: str) -> None:
+def _archive() -> zipfile.ZipFile:
     raw = base64.b64decode(json.loads(ARCHIVE.read_text('utf-8'))['data'], validate=True)
     assert hashlib.sha256(raw).hexdigest() == EXPECTED
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+    return zipfile.ZipFile(io.BytesIO(raw))
+
+
+def read_member(name: str) -> bytes:
+    with _archive() as archive:
+        return archive.read(name)
+
+
+def unpack(target: Path, prefix: str) -> None:
+    with _archive() as archive:
         for info in archive.infolist():
             if info.is_dir() or not info.filename.startswith(prefix):
                 continue

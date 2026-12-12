@@ -35,9 +35,10 @@ def canonical(tmp_path):
 
 def test_canonical_source_is_selected_without_any_text_change(canonical, tmp_path):
     sync = tooling()
-    assert sync.canonical_problems(canonical, '1.0.0') == []
+    version = sync.engine_version(canonical)
+    assert sync.canonical_problems(canonical, version) == []
     original = files(canonical)
-    report = sync.stage_canonical(canonical, tmp_path/'staged', '1.0.0')
+    report = sync.stage_canonical(canonical, tmp_path/'staged', version)
     assert report['texts'] == report['resealed'] == []
     assert files(tmp_path/'staged') == original
     assert (tmp_path/'staged/LICENSE').is_file() and (tmp_path/'staged/NOTICE').is_file()
@@ -47,16 +48,38 @@ def test_canonical_source_is_selected_without_any_text_change(canonical, tmp_pat
 
 @pytest.mark.parametrize('broken', ['LICENSE','NOTICE','python_tools/lib/runtime_identity.py','contracts/core.contract.json'])
 def test_incomplete_or_drifted_canonical_source_is_refused(canonical, tmp_path, broken):
+    sync = tooling()
+    version = sync.engine_version(canonical)
     p = canonical/broken
     p.write_bytes(b'changed')
     with pytest.raises(ValueError):
-        tooling().stage_canonical(canonical, tmp_path/'staged', '1.0.0')
+        sync.stage_canonical(canonical, tmp_path/'staged', version)
     assert not (tmp_path/'staged').exists()
 
 
 def test_canonical_version_is_never_restamped(canonical, tmp_path):
     with pytest.raises(ValueError, match='never restamp'):
-        tooling().stage_canonical(canonical, tmp_path/'staged', '1.0.1')
+        tooling().stage_canonical(canonical, tmp_path/'staged', '99.0.0')
+
+
+def test_equivalent_prerelease_spelling_cannot_admit_a_changed_build(canonical, tmp_path):
+    repo = current_repo(tmp_path)
+    old = tooling().engine_version(canonical)
+    bundled = repo / "src/soulrun/soulrun_aiap"
+    # These equivalent spellings must never count as a version bump.
+    for folder, spelling in ((bundled, "1.8.0-rc.2"), (canonical, "1.8.0rc2")):
+        for name in ("main.aisop.json", "agent_engine.aisop.json", "agent_card.json",
+                     "python_tools/lib/runtime_identity.py", "python_tools/lib/engine_core.py"):
+            path = folder / name
+            path.write_bytes(path.read_bytes().replace(old.encode(), spelling.encode(), 1))
+    tracked = subprocess.run([sys.executable, "-B", str(repo/"tools/sync_engine.py"),
+                              "--write-manifest", "--label", "isolated prerelease-spelling test"],
+                             capture_output=True, text=True, encoding="utf-8", cwd=repo)
+    assert tracked.returncode == 0, tracked.stdout + tracked.stderr
+    before = files(repo/'src/soulrun')
+    done = upgrade(repo, '--from', str(canonical), '--engine-version', '1.8.0rc2', '--dry-run')
+    assert done.returncode == 1 and 'files changed but its version stays' in done.stdout
+    assert files(repo/'src/soulrun') == before and not (repo/'.engine_backups').exists()
 
 
 def current_repo(tmp_path):
@@ -78,7 +101,7 @@ def test_canonical_upgrade_and_restore_keep_every_original_byte(canonical, tmp_p
     before = files(repo/'src/soulrun')
     notice = canonical/'NOTICE'
     notice.write_bytes(notice.read_bytes()+b'\nCanonical roundtrip fixture.\n')
-    done = upgrade(repo, '--from', str(canonical), '--engine-version', '1.0.0', '--same-version')
+    done = upgrade(repo, '--from', str(canonical), '--engine-version', tooling().engine_version(canonical), '--same-version')
     assert done.returncode == 0, done.stdout+done.stderr
     assert 'no texts changed, no resealing' in done.stdout
     assert files(repo/'src/soulrun/soulrun_aiap') == files(canonical)
@@ -93,7 +116,7 @@ def test_canonical_source_cannot_enter_the_legacy_cleaner(canonical, tmp_path):
     sys.path.insert(0, str(ROOT/'tools'))
     import clean_engine
     with pytest.raises(SystemExit, match='never rewrite'):
-        clean_engine.build(canonical, tmp_path/'legacy', '1.0.0')
+        clean_engine.build(canonical, tmp_path/'legacy', tooling().engine_version(canonical))
     assert not (tmp_path/'legacy').exists()
 
 
@@ -105,7 +128,7 @@ def test_interface_failure_is_before_replacement(canonical, tmp_path):
     signature = re.search(r'def init_run\([^)]*\)', text, re.S).group(0)
     core.write_text(text.replace(signature, signature.replace('registry_roots', 'roots'), 1), encoding='utf-8')
     before = files(repo/'src/soulrun')
-    done = upgrade(repo, '--from', str(canonical), '--engine-version', '1.0.0', '--same-version')
+    done = upgrade(repo, '--from', str(canonical), '--engine-version', tooling().engine_version(canonical), '--same-version')
     assert done.returncode == 1 and 'Preflight failed; nothing was changed' in done.stdout
     assert files(repo/'src/soulrun') == before
     assert not (repo/'.engine_backups').exists()
@@ -118,7 +141,8 @@ def test_wording_failure_is_before_replacement(canonical, tmp_path):
     notice = canonical/'NOTICE'
     notice.write_bytes(notice.read_bytes()+b'\nChanged source.\n')
     before = files(repo/'src/soulrun')
-    done = upgrade(repo, '--from', str(canonical), '--engine-version', '1.0.0', '--same-version', '--agent-py', str(agent_py))
+    done = upgrade(repo, '--from', str(canonical), '--engine-version', tooling().engine_version(canonical),
+                   '--same-version', '--agent-py', str(agent_py))
     assert done.returncode == 1 and 'fixed host wording is stale' in done.stdout
     assert files(repo/'src/soulrun') == before
     assert not (repo/'.engine_backups').exists()
@@ -138,10 +162,9 @@ def test_same_version_different_build_cannot_resume(soulrun, agent):
     before = files(Path(ctx.cache_dir))
     asked = soulrun(user_message='continue', session_id='old-build', **HOST)
     assert asked.kind == 'text_only' and asked.cache_dir is None
-    assert asked.doubt['code'] == 'ENGINE_BUILD_MISMATCH' and asked.doubt['endable'] is True
+    assert asked.doubt['code'] == 'ENGINE_BUILD_MISMATCH' and asked.doubt['endable'] is False
     assert asked.doubt['recorded_digest'] == '0'*64
-    assert [o['action'] for o in asked.doubt['options']] == ['call', 'ask', 'cancel']
-    assert asked.doubt['options'][0]['arguments'] == {'user_message': '取消'}
+    assert [o['action'] for o in asked.doubt['options']] == ['ask', 'cancel']
     assert files(Path(ctx.cache_dir)) == before                         # asking changes nothing
 
 
@@ -177,21 +200,27 @@ def test_a_machine_turn_is_still_refused_for_a_run_of_another_build(soulrun, age
     assert files(Path(ctx.cache_dir)) == before
 
 
-def test_one_cancel_word_ends_a_run_of_another_build_without_running_it(soulrun, agent):
+def test_cancel_is_read_only_for_another_build_and_works_for_the_original(soulrun, agent):
     ctx = soulrun(user_message=QUESTION, session_id='old-build-end', **HOST)
+    cache = Path(ctx.cache_dir)
+    note = agent/'.soulrun_cache/.soulrun/runs'/f'{cache.name}.json'
+    owner_note = note.read_bytes()
     other_build(agent, ctx)
-    before = json.loads((Path(ctx.cache_dir)/'_index.json').read_text('utf-8'))
-    asked = soulrun(user_message='取消，换个问题', session_id='old-build-end', **HOST)   # not one cancel word: asked again
-    assert asked.doubt['code'] == 'ENGINE_BUILD_MISMATCH'
-    ended = soulrun(user_message='取消', session_id='old-build-end', **HOST)
-    assert ended.kind == 'text_only' and ended.doubt['code'] == 'ENGINE_BUILD_RUN_ENDED' and ended.doubt['options'] == []
-    assert '已经结束' in ended.text
-    after = json.loads((Path(ctx.cache_dir)/'_index.json').read_text('utf-8'))
+    foreign_note = note.read_bytes()
+    before = files(cache)
+    for message in ('取消，换个问题', '取消'):
+        asked = soulrun(user_message=message, session_id='old-build-end', **HOST)
+        assert asked.kind == 'text_only'
+        assert asked.doubt['code'] == 'ENGINE_BUILD_MISMATCH' and asked.doubt['endable'] is False
+        assert [o['action'] for o in asked.doubt['options']] == ['ask', 'cancel']
+        assert files(cache) == before and note.read_bytes() == foreign_note
+
+    note.write_bytes(owner_note)
+    index = json.loads((cache/'_index.json').read_text('utf-8'))
+    soulrun(user_message='取消', session_id='old-build-end', **HOST)
+    after = json.loads((cache/'_index.json').read_text('utf-8'))
     assert after['run_state'] == 'ABANDONED' and after['run_termination']['kind'] == 'human_termination'
-    assert after['current'] == before['current'] and after['nodes'] == before['nodes']   # no node of it was run
-    assert (Path(ctx.cache_dir)/'_public'/'ended.txt').is_file()
-    fresh = soulrun(user_message=QUESTION, session_id='old-build-end', **HOST)
-    assert fresh.kind == 'program' and fresh.entry_mode == 'fresh' and fresh.cache_dir != ctx.cache_dir
+    assert after['current'] == index['current'] and after['nodes'] == index['nodes']
 
 
 def test_a_run_of_another_engine_version_is_never_ended_here(soulrun, agent):
@@ -206,6 +235,26 @@ def test_a_run_of_another_engine_version_is_never_ended_here(soulrun, agent):
     assert asked.doubt['code'] == 'ENGINE_BUILD_MISMATCH' and asked.doubt['endable'] is False
     assert [o['action'] for o in asked.doubt['options']] == ['ask', 'cancel'] and '不能接着跑，也不能结束它' in asked.text
     assert files(Path(ctx.cache_dir)) == before
+
+
+
+def test_sdk_note_cannot_override_an_active_native_build_marker(soulrun, agent):
+    ctx = soulrun(user_message=QUESTION, session_id='native-build-mismatch', **HOST)
+    cache = Path(ctx.cache_dir)
+    index_file = cache/'_index.json'
+    note = agent/'.soulrun_cache/.soulrun/runs'/f'{cache.name}.json'
+    note_bytes = note.read_bytes()
+    original = json.loads(index_file.read_bytes())
+    assert original['engine_build_sha256'] == soulrun._engine.manifest()['installed_digest']
+    original['engine_build_sha256'] = '0' * 64
+    index_file.write_text(json.dumps(original), encoding='utf-8')
+    before = files(cache)
+    with pytest.raises(soulrun.UsageError) as error:
+        soulrun(user_message='continue', session_id='native-build-mismatch', human_turn=False, **HOST)
+    assert error.value.code == 'ENGINE_BUILD_MISMATCH'
+    reply = soulrun(user_message='取消', session_id='native-build-mismatch', **HOST)
+    assert reply.doubt['code'] == 'ENGINE_BUILD_MISMATCH' and reply.doubt['endable'] is False
+    assert files(cache) == before and note.read_bytes() == note_bytes
 
 
 def test_nonhuman_message_cannot_answer_a_business_gate(soulrun, agent):

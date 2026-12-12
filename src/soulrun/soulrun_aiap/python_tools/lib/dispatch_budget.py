@@ -157,6 +157,8 @@ def _agent_capability_block(index, program, entry, rows):
     if program.execution_loading_mode == 'node':
         tools = (index.get('host') or {}).get('host_tools') or {}
         root = ec.dispatch_scope.root_entry(index, entry) if entry else None
+        if ec._native_aisp_claimed_owner(index, program, entry):
+            return None
         if tools.get('agent') is not True and (rows or (root and ec._declared_mode(program, root) == 'agent')):
             return 'SUBTREE_AGENT_CAPABILITY_UNAVAILABLE'
     return None

@@ -56,7 +56,7 @@ BACKUPS = ROOT / ".engine_backups"
 STAGING = BACKUPS / ".staging"
 ENGINE_ZIP = "soulrun_aiap.zip"
 KEPT_FILES = ("engine_manifest.json", "engine_node.aisop.json")
-VERSION = check_docs.RELEASE_VERSION             # the same rule as a SoulRun release version
+VERSION = check_docs.ENGINE_VERSION
 LEFT_TO_RUN = ("left to run by hand:\n"
                "  python -m pytest\n"
                "  python -m build && python tools/check_dist.py\n"
@@ -124,6 +124,14 @@ def _drop_staging(staging: Path) -> None:
 
 def _release(version: str) -> tuple:
     return tuple(int(n) for n in re.findall(r"\d+", version)[:3])
+
+
+def _spelling_key(version: str) -> str:
+    """Compare equivalent prerequisite version spellings without altering persisted identity."""
+    for semver, package in (("-alpha.", "a"), ("-beta.", "b"), ("-rc.", "rc")):
+        if semver in version:
+            return version.replace(semver, package, 1)
+    return version
 
 
 def plan(staging: Path) -> dict:
@@ -237,8 +245,8 @@ def _already_bundled() -> int:
 
 def upgrade(source: Path, version: str, label: str | None, dry_run: bool, agent_py: str | None,
             same_version: bool, legacy_clean: bool = False) -> int:
-    if not VERSION.fullmatch(version):
-        raise SystemExit(f"--engine-version {version!r} is not a release version such as 1.0.1 (or 1.1.0rc1)")
+    if not VERSION.fullmatch(version) or (legacy_clean and not check_docs.RELEASE_VERSION.fullmatch(version)):
+        raise SystemExit(f"--engine-version {version!r} is not valid for this source form (e.g. 1.0.1 or canonical 1.1.0-rc.1)")
     source = _engine_tree(source)                 # refused before anything is made
     staging = _fresh_staging()
     try:
@@ -274,7 +282,7 @@ def upgrade(source: Path, version: str, label: str | None, dry_run: bool, agent_
                 print(f"  ... {len(names) - 20} more {kind}")
         if p["same_contents"]:
             return _already_bundled()
-        if p["new_engine"] == p["old_engine"] and not same_version:
+        if _spelling_key(p["new_engine"]) == _spelling_key(p["old_engine"]) and not same_version:
             print(f"PROBLEM: the engine's files changed but its version stays {version}: a run records the version it "
                   "started with, so a changed engine needs a new one. Give a new --engine-version (or --same-version "
                   "to keep it on purpose); nothing was changed")

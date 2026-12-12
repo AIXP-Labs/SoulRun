@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,7 @@ import pytest
 
 import soulbot_side
 from conftest import ROOT
-from legacy_snapshot import unpack
+from legacy_snapshot import read_member, unpack
 
 SKIP = shutil.ignore_patterns("__pycache__", ".pytest_cache", ".execution_cache", "*.pyc")
 CORE = Path("python_tools") / "lib" / "engine_core.py"
@@ -32,9 +33,8 @@ def _known_leftovers() -> dict:
 
 
 KNOWN_LEFTOVERS = _known_leftovers()               # what the bundled engine still carries, cleaned with the next one
-# The bundled engine's version, whatever it is now, a newer one to bring in and an older one: no test here names a
-# version that the next engine brought in would make wrong.
-CURRENT = json.loads((ROOT / "src" / "soulrun" / "engine_manifest.json").read_text(encoding="utf-8"))["engine_version"]
+# Each test repository starts from the verified precanonical archive, whatever the live checkout bundles.
+CURRENT = json.loads(read_member("src/soulrun/engine_manifest.json"))["engine_version"]
 _MAJOR, _MINOR, _PATCH = (int(re.match(r"\d+", part).group(0)) for part in CURRENT.split(".")[:3])
 NEWER, OLDER = f"{_MAJOR}.{_MINOR}.{_PATCH + 1}", "0.0.1"
 
@@ -145,7 +145,7 @@ def test_the_bundled_engine_brought_in_again(repo, tmp_path):
 def test_an_engine_version_that_is_not_a_release_version_is_refused(repo, tmp_path, version):
     before = _snapshot(repo)
     done = _run(repo, "--from", str(_newer(repo, tmp_path)), "--engine-version", version)
-    assert done.returncode == 1 and "is not a release version" in done.stderr and _snapshot(repo) == before
+    assert done.returncode == 1 and "is not valid for this source form" in done.stderr and _snapshot(repo) == before
     assert not (repo / ".engine_backups").exists() or not _kept_dirs(repo)
 
 
@@ -155,6 +155,11 @@ def test_going_back_to_a_lower_version_is_noted(repo, tmp_path):
 
 
 def test_an_upgrade_is_cleaned_on_the_way_in_and_the_way_back_restores_every_byte(repo, tmp_path):
+    # The archive supplies the engine, and the checkout supplies the docs. Align the generated
+    # engine markers to the archived fixture before recording the bytes that restore must recover.
+    docs_tool = runpy.run_path(str(repo / "tools" / "check_docs.py"))
+    docs_tool["set_engine_version"](repo, CURRENT)
+    before_docs = {path: path.read_bytes() for path in repo.glob("*.md")}
     tree = _newer(repo, tmp_path)
     before, old_package = _snapshot(repo), _package_version(repo)
 
@@ -175,8 +180,21 @@ def test_an_upgrade_is_cleaned_on_the_way_in_and_the_way_back_restores_every_byt
                           capture_output=True).returncode == 0
     assert "SoulBot's agent.py not found" in done.stdout and "python -m pytest" in done.stdout
     assert "calls    the new engine takes every call SoulRun makes" in done.stdout
-    assert f"docs     engine version {NEWER} written in DEPENDENCIES.md, DEPENDENCIES_CN.md, GUIDE.md" in done.stdout
-    assert f"SoulRun engine `{NEWER}`" in (repo / "DEPENDENCIES.md").read_text(encoding="utf-8")
+    markers = {
+        "CONTRIBUTING.md": "the bundled engine is version {}. The processes below",
+        "CONTRIBUTING_CN.md": "\u5185\u7f6e\u5f15\u64ce\u7248\u672c\u4e3a {}\u3002\u4e0b\u65b9\u6d41\u7a0b",
+        "DEPENDENCIES.md": "SoulRun engine `{}` (`soulrun.ENGINE_VERSION`)",
+        "DEPENDENCIES_CN.md": "SoulRun \u5f15\u64ce `{}`\uff08`soulrun.ENGINE_VERSION`\uff09",
+        "GUIDE.md": "\uff0c\u5f15\u64ce {} |",
+    }
+    assert f"docs     engine version {NEWER} written in {', '.join(markers)}" in done.stdout.splitlines()
+    expected_docs = before_docs.copy()
+    for name, marker in markers.items():
+        path = repo / name
+        old = marker.format(CURRENT).encode("utf-8")
+        assert expected_docs[path].count(old) == 1, name
+        expected_docs[path] = expected_docs[path].replace(old, marker.format(NEWER).encode("utf-8"))
+    assert {path: path.read_bytes() for path in repo.glob("*.md")} == expected_docs
     kept = _kept_dirs(repo)
     assert len(kept) == 1 and kept[0].name.startswith(f"{CURRENT}-") and "-drifted-" not in kept[0].name
     texts = list((repo / ".engine_backups").glob(f"cleaned-texts-{NEWER}-*.txt"))
@@ -191,7 +209,7 @@ def test_an_upgrade_is_cleaned_on_the_way_in_and_the_way_back_restores_every_byt
     assert back.returncode == 0, back.stdout + back.stderr
     assert f"{CURRENT} restored, files match the kept manifest" in back.stdout
     assert _snapshot(repo) == before                 # byte for byte, the manifest too (the kept one is put back as it was)
-    assert all((repo / d.name).read_bytes() == d.read_bytes() for d in ROOT.glob("*.md"))        # the documents too
+    assert {path: path.read_bytes() for path in repo.glob("*.md")} == before_docs
 
 
 def test_history_the_rules_do_not_know_stops_the_upgrade_before_anything_changes(repo, tmp_path):

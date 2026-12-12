@@ -20,9 +20,7 @@ Exit code 0 when everything holds, 1 otherwise.
 from __future__ import annotations
 
 import hashlib
-import fnmatch
 import json
-import os
 import re
 import stat
 import sys
@@ -33,40 +31,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import privacy_rules  # noqa: E402  - the rules every privacy check shares
+from privacy_rules import private_directory as _private_directory  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "src" / "soulrun" / "engine_manifest.json"
 ENGINE = "soulrun/soulrun_aiap/"
 NOT_INSTALLED = ("tests/", "RELEASE", "pytest.ini")
 RELATIVE_LINK = re.compile(r"\]\((?!https?://|mailto:)([^)\s]+)\)")
-# Folders a package must never carry: caches, run data (the users' own words), kept engines, a repository.
-CACHES = ("__pycache__", ".pytest_cache", ".execution_cache", ".ruff_cache", ".mypy_cache", ".soulrun", ".soulrun_cache",
-          ".engine_backups", ".git")
-PRIVATE_DIRS = frozenset({".claude", ".codex", ".gemini", ".opencode", ".cursor", ".vscode", ".idea", ".ssh", ".aws"})
-LOCAL_PATTERNS = (".venv*", "venv", "venv-*", "env", ".wheel-smoke", ".tox", ".nox",
-                  "dist", "build", "release-dist", "release-dist-*", "htmlcov", "*.egg-info", "*.egg")
-PRIVATE_FILES = frozenset({".pypirc", ".netrc", "_netrc", "auth.json", "credentials.json",
-                           "id_rsa", "id_ed25519", "id_ecdsa", ".coverage", "coverage.xml", "coverage.json",
-                           ".ds_store", "thumbs.db", "desktop.ini"})
-
-
-def _secret_files(names: list[str]) -> list[str]:
-    """Local/private files are refused by name even when their contents look harmless."""
-    result = []
-    for name in names:
-        for part in name.split("/"):
-            base = part.casefold()
-            environment = base == ".env" or (base.startswith(".env.") and base != ".env.example")
-            if environment or base in PRIVATE_FILES or base.startswith(".coverage.") or \
-                    base.endswith((".pem", ".key", ".p12", ".pfx", ".log")) or ".private." in base:
-                result.append(name)
-                break
-    return result
-
-
-def _private_directory(names: list[str]) -> bool:
-    return any(part.casefold() in PRIVATE_DIRS or any(fnmatch.fnmatchcase(part.casefold(), pattern) for pattern in LOCAL_PATTERNS)
-               for name in names for part in name.split("/"))
+JUNIT_ROOT = re.compile(r"<testsuites?(?=[\s/>])")
+XML_SPACE = re.compile(r"\s*")
 
 
 def _member_paths(members: list[tuple[str, bool]], label: str) -> list[str]:
@@ -80,29 +53,59 @@ def _member_paths(members: list[tuple[str, bool]], label: str) -> list[str]:
             problems.append(f"the {label} contains an unsafe member path at entry {number}")
         if normalized in seen:
             problems.append(f"the {label} contains a duplicate member path at entry {number}")
+        if privacy_rules.sensitive_label(normalized):
+            problems.append(f"the {label} contains a private member name at entry {number}")
         seen.add(normalized)
     return problems
 
 
-def _extra_words() -> list[bytes]:
-    return [w.strip().encode("utf-8") for w in os.environ.get("SOULRUN_PRIVACY_WORDS", "").split(",") if w.strip()]
+def _local_material(names: list[str], label: str) -> list[str]:
+    """Apply the same exclusions to source inputs and to both archive formats."""
+    problems = []
+    if any(privacy_rules.cache_path(name) for name in names):
+        problems.append(f"the {label} contains a cache or run-data folder")
+    problems += [f"the {label} contains a secrets file: {privacy_rules.safe_label(name)}"
+                 for name in names if privacy_rules.private_file(name)]
+    if _private_directory(names):
+        problems.append(f"the {label} contains a private or local-configuration folder")
+    return problems
+
+
+def _junit_report(text: str) -> bool:
+    pos = int(text.startswith("\ufeff"))
+    while True:
+        pos = XML_SPACE.match(text, pos).end()
+        for opening, closing in (("<?", "?>"), ("<!--", "-->")):
+            if text.startswith(opening, pos):
+                end = text.find(closing, pos + len(opening))
+                if end == -1:
+                    return False
+                pos = end + len(closing)
+                break
+        else:
+            return JUNIT_ROOT.match(text, pos) is not None
 
 
 def _privacy(name: str, data: bytes, problems: list[str]) -> None:
-    if name.endswith(privacy_rules.SELF):              # the rules themselves spell the patterns out
+    name = privacy_rules.safe_label(name)
+    if data.startswith(b"SQLite format 3\0"):
+        problems.append(f"raw SQLite database in {name}")
         return
     text = privacy_rules.text_of(data)                 # UTF-16 too: a path written by a Windows tool
+    if _junit_report(text):
+        problems.append(f"raw JUnit report in {name}")
     for label, _ in privacy_rules.credentials(text)[:1]:
         problems.append(f"credential ({label}) in {name}")
-    for path, _ in privacy_rules.home_paths(text)[:1]:
-        problems.append(f"home-folder path in {name}: {path}")
-    for address, _ in privacy_rules.emails(text)[:1]:
-        problems.append(f"e-mail address in {name}: {address}")
-    lowered = text.casefold()
-    for word in _extra_words():
-        if word.decode("utf-8").casefold() in lowered:
-            problems.append(f"a word from SOULRUN_PRIVACY_WORDS appears in {name}")
-            break
+    if privacy_rules.home_paths(text):
+        problems.append(f"home-folder path in {name}")
+    if privacy_rules.emails(text):
+        problems.append(f"unapproved e-mail address in {name}")
+    if privacy_rules.URL_USERINFO.search(text):
+        problems.append(f"URL user information in {name}")
+    if privacy_rules.PERSONAL_SID.search(text):
+        problems.append(f"personal SID in {name}")
+    if privacy_rules.contains_private_word(text):
+        problems.append(f"a word from SOULRUN_PRIVACY_WORDS appears in {name}")
 
 
 def _own_files() -> set[str]:
@@ -155,11 +158,7 @@ def check_wheel(path: Path) -> list[str]:
                          "soulrun/_agent_text.py", "soulrun/cli.py", "soulrun/host.py", "soulrun/engine_node.aisop.json"):
             if required not in names:
                 problems.append(f"missing from the wheel: {required}")
-        if any(part in name.split("/") for name in names for part in CACHES):
-            problems.append("the wheel contains a cache or run-data folder")
-        problems += [f"the wheel contains a secrets file: {name}" for name in _secret_files(names)]
-        if _private_directory(names):
-            problems.append("the wheel contains a private or local-configuration folder")
+        problems += _local_material(names, "wheel")
         own = _own_files()                             # a list of what is shipped, not of what is kept out
         problems += [f"file in the wheel that SoulRun does not ship: {name}" for name in names
                      if not name.startswith(ENGINE) and name not in own and not _dist_info(name)]
@@ -168,7 +167,7 @@ def check_wheel(path: Path) -> list[str]:
         metadata = wheel.read(by_name[info]).decode("utf-8") if info else ""
         runtime = [line for line in metadata.splitlines() if line.startswith("Requires-Dist:") and "extra ==" not in line]
         if runtime:                                  # optional extras (dev, release) are not runtime dependencies
-            problems.append(f"the wheel declares a runtime dependency; SoulRun must have none: {runtime[0]}")
+            problems.append("the wheel declares a runtime dependency; SoulRun must have none")
         if not entry or "soulrun = soulrun.cli:main" not in wheel.read(by_name[entry]).decode("utf-8"):
             problems.append("the wheel does not install the soulrun command")
         description = metadata.split("\n\n", 1)[1] if "\n\n" in metadata else ""
@@ -176,11 +175,13 @@ def check_wheel(path: Path) -> list[str]:
             problems.append("the wheel carries no long description (README.md)")
         relative = RELATIVE_LINK.findall(description)
         if relative:                                 # on a package index the README stands alone (tools/pypi_readme.py)
-            problems.append(f"the long description links relatively, which leads nowhere on a package index: {relative[0]}")
+            problems.append("the long description links relatively, which leads nowhere on a package index: "
+                            + privacy_rules.safe_label(relative[0]))
         for member in members:
             if not member.is_dir():
                 _privacy(f"{path.name}:{member.filename}", wheel.read(member), problems)
-        print(f"{path.name}: {len(names)} files, {len(engine)} engine files (manifest installs {len(expected)})")
+        print(f"{privacy_rules.safe_label(path.name)}: {len(names)} files, "
+              f"{len(engine)} engine files (manifest installs {len(expected)})")
     return problems
 
 
@@ -204,11 +205,7 @@ def check_sdist(path: Path) -> list[str]:
             if required not in names:
                 problems.append(f"missing from the source archive: {required}")
         all_names = [m.name.split("/", 1)[1] for m in members if "/" in m.name]
-        if any(part in name.split("/") for name in all_names for part in CACHES):
-            problems.append("the source archive contains a cache or run-data folder")
-        problems += [f"the source archive contains a secrets file: {name}" for name in _secret_files(all_names)]
-        if _private_directory([m.name for m in members]):
-            problems.append("the source archive contains a private or local-configuration folder")
+        problems += _local_material(all_names, "source archive")
         tops, allowed = sorted({name.split("/", 1)[0] for name in names}), _sdist_tops()
         problems += [f"in the source archive but not in pyproject.toml's sdist include list: {top}" for top in tops if top not in allowed]
         owners = sorted({(m.uname, m.gname) for m in members if m.uname or m.gname})
@@ -217,7 +214,7 @@ def check_sdist(path: Path) -> list[str]:
         for member in members:
             if member.isfile():
                 _privacy(f"{path.name}:{member.name}", archive.extractfile(member).read(), problems)
-        print(f"{path.name}: {len(names)} files")
+        print(f"{privacy_rules.safe_label(path.name)}: {len(names)} files")
     return problems
 
 
@@ -230,7 +227,7 @@ def main(argv: list[str]) -> int:
     checked = 0
     for target in targets:
         if not target.is_file():
-            problems.append(f"no such file: {target}")
+            problems.append(f"no such file: {privacy_rules.safe_label(target.name)}")
         elif target.suffix == ".whl":
             problems += check_wheel(target)
             checked += 1
@@ -238,7 +235,7 @@ def main(argv: list[str]) -> int:
             problems += check_sdist(target)
             checked += 1
         else:
-            problems.append(f"not a package (a .whl or a .tar.gz): {target}")
+            problems.append(f"not a package (a .whl or a .tar.gz): {privacy_rules.safe_label(target.name)}")
     if not checked:
         problems.append("no package was checked")
     for line in problems:

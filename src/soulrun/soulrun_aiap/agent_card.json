@@ -1,6 +1,6 @@
 {
   "name": "soulrun_aiap",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "program_id": "dev.soulrun.soulrun_aiap",
   "protocol": "AIAP V1.0.0",
   "pattern": "A",
@@ -61,7 +61,7 @@
       }
     }
   ],
-  "governance_hash": "fe447f5dc20483e7",
+  "governance_hash": "32ac88749226fb73",
   "homepage": "https://soulrun.dev",
   "license": "Apache-2.0",
   "license_url": "https://github.com/AIXP-Labs/SoulRun/blob/main/LICENSE",

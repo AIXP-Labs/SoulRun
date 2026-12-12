@@ -1,14 +1,18 @@
 # SoulBot on SoulRun: How It Is Wired
 
 SoulBot runs its agents' turns through SoulRun: an agent that opts in hands every turn to `soulrun(...)`, and the
-engine it runs is the one bundled in this package (`soulrun_aiap`, version 1.0.0). SoulBot keeps no engine copy of its
+engine it runs is the one bundled with the SoulRun SDK it actually imports. SoulBot keeps no engine copy of its
 own for such an agent. This page describes that wiring as SoulBot has it, and what a host has to get right around
 it. Nothing in this repository changes SoulBot.
 
 This is a reference integration for opted-in agents, based on recorded host wiring, not an assertion that
 every SoulBot release or live installation has these exact internals. The code below is a skeleton with
 host-provided names and omitted plumbing, not a standalone runnable agent. Verify that framework version's
-own interfaces and imported SoulRun package before adapting it; a document edit does not update the framework.
+own interfaces before adapting it. Use the Python interpreter that runs the host to check the imported
+`soulrun.__file__`, then run `python -m soulrun --version` and `python -m soulrun --verify-engine` with that
+interpreter. SDK 1.0.2 bundles engine 1.0.3; this does not change a different installed host.
+Keep import paths and full diagnostic output private. SoulRun manages execution, the host manages
+presentation and session access, and the connection layer communicates with the model.
 
 ## The agent (`agent.py`)
 
@@ -60,11 +64,16 @@ root_agent = LlmAgent(name=_AGENT_DIR.name, engine_backend='soulrun', instructio
   line (the interpreter running SoulRun, by full path); the agent's model CLI must be allowed to run it.
 - `host_tools` truthfully describes the managed tools available in that host session. Set `{"agent": True}` only
   when real dispatch is available and qualified; a provider label or model claim is not that evidence.
-  With `False` the engine runs a node meant for a sub-agent inline. Reporting events alone proves no original-child identity.
+  With `False`, inline execution is possible only when permitted. A native AISP entry requiring an agent may
+  return `AISP_AGENT_CAPABILITY_UNAVAILABLE`. Reporting events alone proves no original-child identity.
 - Besides `agent.py` and its heartbeat program, the agent folder holds its programs (`aiap/`, `aisp/`) and its run
   data (`.soulrun_cache/`). It carries no engine folder - no `soulrun_aiap/` and no `soulbot_execute_engine_aiap/`.
 
 ## The host
+
+The reference host below pins a specific cache layout. Do not set `SOULRUN_MANAGED_CACHE_PARENT` behind
+its back: a digest-based root conflicts with that fixed path. A different host adopting managed roots must
+use the same resolved root for serving, expanding references, recording delivery and reading history.
 
 | Where in SoulBot | What it does with SoulRun |
 | --- | --- |
@@ -95,14 +104,12 @@ root_agent = LlmAgent(name=_AGENT_DIR.name, engine_backend='soulrun', instructio
   or `soulrun_aiap/`) were made by another engine. SoulBot shows them read-only and never continues them or answers
   their open questions with SoulRun's engine; new work starts in a new conversation.
   Framework display support does not promise SoulRun can interpret every historical format, including v6 records.
-- **Runs of another SoulRun build are asked about.** A run records the exact engine digest it began with. When the
-  installed SoulRun carries a different build - even under the same version number - or the run has no record of its
-  build, the conversation's unfinished run is not continued: a human turn gets a question
-  (`run.doubt["code"] == "ENGINE_BUILD_MISMATCH"`) offering to end that run, to work in another conversation, or to
-  leave it. A reply of one cancel word (`取消`, `cancel`, `stop` ...)
-  ends it through the engine's own `terminate_run` (marked as ended by the human; none of its steps is run) - only a
-  run of the same engine version can be ended so. A machine turn (`human_turn=False`) is refused with the
-  `ENGINE_BUILD_MISMATCH` error. So upgrade SoulRun when no run is waiting, or expect that question.
+- **An unfinished run stays with its original SoulRun build.** If its SDK build record or native build marker is
+  missing or does not match, even at the same engine version, the installed build neither continues nor ends it.
+  A human turn gets `run.doubt["code"] == "ENGINE_BUILD_MISMATCH"` with `endable` set to `False`: work in a new
+  conversation or leave the run untouched. A machine turn (`human_turn=False`) is refused with the same error code.
+  To continue or end the run, use its original complete environment. Before an upgrade, finish active runs there
+  or retain that environment for them.
 - **A gate is answered by a human.** While a run waits at a gate for the human's answer (`WAITING_USER`), SoulRun
   refuses a machine turn (`human_turn=False`) with `HUMAN_REPLY_REQUIRED`, and so it does, with
   `SOULBOT_RESUME_INTERRUPTED_RUNS` off, at a run whose engine stop was cut off before its index write and at a run
@@ -152,6 +159,6 @@ passes `human_turn=False`.
 Before, each agent carried `soulbot_execute_engine_aiap/` (engine program and runs together) and `agent.py` built the
 engine blocks itself, about 200 lines. Now the program is SoulRun's, the runs are in `<agent>/.soulrun_cache` (the
 engine's runs in `.execution_cache/`, SoulRun's own small records beside them in `.soulrun/`), and `agent.py` calls
-`soulrun(...)`. The shape of a run and, with `slim_program=False`, every block the model reads are the same as
-before; the default program form is the slim one. The engine's version is 1.0.0, and every 1.x engine keeps the
-feature set the engine inherited (see the README's [The Engine](../../README.md#the-engine)).
+`soulrun(...)`. The default program form is slim; `slim_program=False` selects the entry-path form. Neither form
+migrates old runs or makes different builds interchangeable. See the README's
+[local qualification](../../README.md#soulrun-102-local-qualification) for the tested scope.

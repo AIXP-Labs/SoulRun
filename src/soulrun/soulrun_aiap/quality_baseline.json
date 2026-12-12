@@ -1,6 +1,6 @@
 {
   "scoring_scale": "1-5",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "trust_level": 3,
   "status": "draft",
   "snapshot_date": "2026-09-05",
@@ -12,5 +12,5 @@
     "checks": "C-01..C-11 per 04 series doc 02 section 3",
     "last_run": null
   },
-  "governance_hash": "fe447f5dc20483e7"
+  "governance_hash": "32ac88749226fb73"
 }

@@ -39,11 +39,14 @@ def save_full(ctx) -> Path | None:
     still printed - only the "read the rest in this file" pointer is missing."""
     if not ctx.cache_dir or not ctx.places:
         return None
-    target = Path(ctx.places["soulrun_cache_dir"]) / ENTRIES_DIR / f"{Path(ctx.cache_dir).name}.txt"
-    try:
-        return _records.write_whole(target, ctx.text)
-    except OSError:
-        return None
+    with _records.current_delivery_run(ctx.cache_dir, ctx._delivery_turn) as run:
+        if run is None:
+            return None
+        target = run.parent.parent / ENTRIES_DIR / f"{run.name}.txt"
+        try:
+            return _records.write_whole(target, ctx.text)
+        except OSError:
+            return None
 
 
 def _shorten_long_lines(text: str, saved: Path | None) -> str:
@@ -76,12 +79,12 @@ def for_shell(ctx) -> tuple[str, Path | None]:
         # The slim entry says the program's first part is below: without it that would be untrue, so the turn is printed
         # in the entry-path form instead - the model reads main.aisop.json itself (see form_shown) and nothing is handed
         # out by node in this turn; a note about an interruption stays.
-        from . import _records
-        _records.clear_delivered(ctx.cache_dir)
+        if ctx._delivery_turn is not None:
+            _records.clear_delivered(ctx.cache_dir, turn=ctx._delivery_turn)
         text = _blocks.join(_blocks.entry_path_blocks(ctx.data, ctx.blocks[0]))
     elif ctx.program:
         head = [block for block in ctx.blocks if ctx.program not in block]     # the program block, bare or wrapped
-        marker = json.dumps({"program": {"omitted": True, "chars": len(ctx.program), "read": str(saved)}}, ensure_ascii=False)
+        marker = json.dumps({"program": {"omitted": True, "chars": len(ctx.program), "read": str(saved) if saved is not None else None}}, ensure_ascii=False)
         text = _blocks.join([*head, marker])
     if size(text) > print_cap():
         text = _shorten_long_lines(text, saved)

@@ -8,7 +8,132 @@ changes only when the engine does. The version promises SoulRun's own surface; w
 the modules `host.engine()` reaches, the inside of the dicts the host doors return, the engine's error codes, the
 files inside a run) changes with the engine version and is outside it ([GOVERNANCE.md](GOVERNANCE.md#versioning)).
 
-## [1.0.1] - Unreleased
+<a id="102---unreleased"></a>
+
+## [1.0.2] - Released (2026-12-12)
+
+SDK `1.0.2` bundles canonical engine `1.0.3`; the package still has no runtime dependencies.
+SDK `1.0.2` 内置规范引擎 `1.0.3`，继续保持零运行时依赖。
+
+The date identifies this release entry. Check the package index and artifact hashes separately before installing.
+日期标识本条发行记录。安装前请另行核对包索引中的版本和制品摘要。
+
+### Upgrade and compatibility / 升级与兼容性
+
+- **EN** With the same engine version but a different build, SDK `1.0.1` could end an unfinished run on explicit
+  human cancellation. SDK `1.0.2` neither resumes nor ends such a run, even on cancellation. A missing or
+  mismatched build record leaves the run untouched. Human calls receive a question with `endable=False`;
+  non-human calls are refused with `ENGINE_BUILD_MISMATCH`. This is a behavior change, not a record-format change.
+- **中文** 内核版本相同但构建不同时，SDK `1.0.1` 曾允许人明确取消未完成的运行。SDK `1.0.2` 不接续也不结束
+  异构建旧场，即使用户明确取消。构建记录缺失或不匹配时保留原场。人的回合收到 `endable=False` 的问题；
+  非人回合以 `ENGINE_BUILD_MISMATCH` 拒绝。这是行为兼容性变化，不是记录格式变更。
+- **EN** Keep the original SDK, engine build, cache root and session together. Resume or end the old run in that
+  environment. If unavailable, preserve the old run and open a new session for new work; do not edit, move or replay
+  the old record to bypass the check. Opt-in `SOULRUN_MANAGED_CACHE_PARENT` separates roots by verified engine digest,
+  without migrating old runs, changing permissions or isolating users who share a root.
+- **中文** 一并保留原 SDK、内核构建、缓存根和会话，在原环境继续或结束旧场。原环境不可用就保留旧场，
+  新任务另开会话；不要改写、移动或重放旧记录来绕过核验。可选的 `SOULRUN_MANAGED_CACHE_PARENT` 按已核验内核摘要分根，
+  不迁移旧场、不改变文件权限，也不隔离共用缓存根的用户。
+
+### Execution and recovery / 执行与恢复
+
+- **EN** Reject unreadable or invalid AIAP metadata instead of interpreting it as undeclared permission. Stop before
+  dispatch or effects if a declared nested AIAP cannot be resolved. On Windows, the AIAP V1.0.0 read-only fallback
+  for direct, integrity-listed files under `reference/`, when the workspace grant denies the read, binds it
+  to the observed bytes; it does not grant writes.
+- **中文** AIAP 元数据不可读或无效时拒绝，不按未声明权限处理。已声明的嵌套 AIAP 无法解析时，在派发或产生副作用前停止。
+  Windows 上，工作目录授权拒绝读取时，AIAP V1.0.0 对完整性清单所列 `reference/` 直属文件的只读路径绑定到核验过的原字节，
+  不授予写入。
+- **EN** Bind exact native AISP entries to the original author contract, declared read-only resources and current
+  occurrence. Resource drift follows the existing restore-or-cancel path. Preserve native AISP Agent boundaries,
+  bound subgraph completion, and trusted module-input proofs on repeated reads or retries within the same turn.
+- **中文** 精确原生 AISP 入口绑定原作者合同、声明的只读资源及当前访次；资源漂移走既有恢复或取消路径。
+  保留原生 AISP Agent 边界、已绑定子图完成回传，以及同一轮内读取或重试时的受信子图输入原始凭证。
+- **EN** For trusted native timed confirmation, bind the menu and planned effect to the current occurrence. A
+  confirmation-only inline main node may retry a timeout or unavailable interface only if an immediate retry is
+  declared and attempts remain; each attempt needs a fresh wait and human decision. At the first visit of a single
+  local inline subgraph, an unrouted failure without a local retry may report through the parent's terminal
+  diagnostic. A bound inline main graph may use a terminal handler with one literal local print when it is
+  statically distinct from normal effects. These paths preserve the original failure and question, not new authority.
+- **中文** 受信原生限时确认把菜单和拟执行效果绑定到当前访次。内联主图节点只有一条确认、声明立即重试且仍有次数时，
+  才能在超时或界面不可用后重试；每次重新等待并取得人答。单层本地内联子图首次访问中，本层无匹配路由或重试的失败可由父层
+  终态诊断报告。已绑定的内联主图在正常效果可静态区分时，可执行仅含一条字面量本地打印的终止处理。
+  这些路径保留原失败和题面，不授予新权限。
+- **EN** Serialize host Stop records and stop-judge decisions; keep unique stop IDs and retain competing attempts,
+  while accepting only one decision per pending judge. Bind SDK/CLI delivery to the original engine build, trace and
+  turn so late replies cannot replace newer records and concurrent same-turn observations are retained. Settled runs
+  remain read-only on entry; a child ticket does not permit reading a terminal reply.
+- **中文** 并发宿主 Stop 和停止裁定串行记账，保留唯一停止编号和竞争尝试，同一待决裁定只接受一次。
+  SDK／CLI 交付绑定原内核构建、trace 和轮次；晚到的回复不覆盖新记录，并发同轮观察继续保留。
+  终态入口只读，子代理票据不授权读取终态回复。
+
+### Host interfaces / 宿主接口
+
+- **EN** `AispUserMessage` and `aisp_user_message` expose the active bound author input to a node-driven host.
+  `read_confirmation_failure_report` reads an already-settled failure by question ID without serving another
+  node. Neither interface grants tool or write permission or substitutes for the original human answer.
+- **中文** `AispUserMessage` 和 `aisp_user_message` 向逐节点宿主投影当前已绑定的作者输入。
+  `read_confirmation_failure_report` 按问题 ID 只读查询已落定的确认失败，不再发放节点。
+  这些接口不授予工具权限或写入权限，也不代替原始人答。
+- **EN** Confirmation (`bind_guarded_confirmation`, `bind_timed_confirmation`), guarded search
+  (`bind_guarded_search`), bounded Map (`bind_bounded_map`), state reads (`bind_state_get`) and module inputs
+  (`serve_with_module_inputs`) need explicit trusted-host integration. Loading the SDK or CLI alone confers none of
+  those capabilities. Provider sessions, tool permissions and human approval remain the host's responsibility.
+- **中文** 确认（`bind_guarded_confirmation`、`bind_timed_confirmation`）、受守卫搜索（`bind_guarded_search`）、
+  有界 Map（`bind_bounded_map`）、状态读取（`bind_state_get`）和子图输入（`serve_with_module_inputs`）须由受信宿主
+  显式接入。仅加载 SDK 或 CLI 不获得这些能力。提供方会话、工具权限和人类审批仍由宿主管理。
+- **EN** The same boundary applies to `bind_serial_convergence`, `bind_independent_convergence`,
+  `claim_independent_convergence`, `convergence_recovery_commitment`, `recover_claimed_convergence`,
+  `observe_claimed_convergence_recovery`, `ClaimedConvergenceRecoveryObservation` and
+  `ConvergenceRecoveryChildObservation`. Keep the required run/build/occurrence bindings; observation alone
+  does not authorize continuation. Existing guarded-search behavior is unchanged.
+- **中文** 同一边界适用于 `bind_serial_convergence`、`bind_independent_convergence`、
+  `claim_independent_convergence`、`convergence_recovery_commitment`、`recover_claimed_convergence`、
+  `observe_claimed_convergence_recovery`、`ClaimedConvergenceRecoveryObservation` 和
+  `ConvergenceRecoveryChildObservation`。必须保留原运行、构建及访次绑定；观察本身不授权继续。
+  已有受守卫搜索行为不变。
+
+### Documentation and privacy / 文档与隐私
+
+- **EN** Both example hosts show local help for blank input. They print expanded replies before recording menu
+  delivery and report that they do not store a transcript. A failed write must not count as delivery.
+- **中文** 两个示例宿主遇到空白输入时显示本地帮助。它们先输出展开后的回复，再记菜单送达，并如实声明未保存对话。
+  输出失败不记送达。
+- **EN** Align the bilingual READMEs on installation, first calls and host isolation. Local help and human questions
+  are not model calls. Correct the shipped guide on cross-build upgrades and message-file moves that can fail
+  and leave files in place. A session ID or a Git ignore rule is not access control.
+- **中文** 中英文 README 对齐安装、首次调用与宿主隔离说明，本地帮助及人类问题不调用模型。
+  随包指南改准跨构建升级和消息文件迁移说明：迁移可能失败并留下原文件。会话 ID 和 Git 忽略规则都不是访问控制。
+- **EN** A gate answer passed by temporary file stays out of subprocess arguments. Protect the temporary
+  directory: interruption or failed cleanup can leave the file behind.
+- **中文** 门答复用临时文件传递，正文不进子进程参数。请保护临时目录，中断或清理失败可能留下文件。
+- **EN** Ignore common raw report names and local authentication stores without hiding public templates. Package
+  checks also reject renamed JUnit reports and SQLite databases by content. Privacy diagnostics report categories
+  without echoing detected credentials, personal paths or unapproved email addresses.
+- **中文** 忽略常见原始报告和本机认证材料，保留公开模板。制品检查按内容拒绝改名的 JUnit 报告和 SQLite 数据库。
+  隐私诊断只报类别，不回显匹配的凭据、个人路径或未授权邮箱。
+
+### Verification and limits / 验收与限制
+
+- **EN** The public package refuses E3 exclusive creation and ships no callable binding or provider for it. Keep
+  existing private builds with their original runs. This entry does not claim E4 integration qualification. The
+  Windows restricted-token default-folder limit (S1) remains; there is no inherited-ACL fallback.
+- **中文** 公开包拒绝 E3 独占新建，不交付其可调用绑定或提供器；既有私有构建和原场独立保留。
+  本节不声称 E4 集成已验收。Windows 受限令牌默认目录限制（S1）仍在，不回退到继承父目录 ACL。
+- **EN** See the [local verification scope](README.md#soulrun-102-local-qualification). Earlier engine
+  `1.1.0-rc.5` through `1.1.0-rc.8` results apply only to those trial builds. Local matrices and later targeted
+  checks are not evidence of hosted CI for the exact release commit, publication, or production qualification.
+  [TestPyPI verification](INSTALL.md#八testpypi-验证) remains required before publication.
+- **中文** 见[本地验收范围](README_CN.md#soulrun-102-本地验收范围)。较早的内核 `1.1.0-rc.5` 至 `1.1.0-rc.8`
+  的证据只适用于那些试验构建。本地矩阵及后续定向检查不证明远端 CI、正式发布或生产资格；
+  远端 CI 只认确切发布提交。正式发布前仍须完成 [TestPyPI 制品核验](INSTALL.md#八testpypi-验证)。
+
+<a id="101---unreleased"></a>
+
+## [1.0.1] - 2026-11-12
+
+> The 2026-11-12 release archive labeled this section Unreleased. The original release text is preserved below, including its references to the pre-release state.
+> 2026-11-12 发行制品把本节标为 Unreleased。以下保留发行原文，包括发布前状态的表述。
 
 - Preserve the existing private `0o700` run-folder creation policy. The Windows restricted-token default-folder
   limitation remains unresolved; no inherited-ACL fallback, added principals or existing-permission changes.

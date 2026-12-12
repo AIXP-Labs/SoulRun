@@ -11,10 +11,10 @@ QUESTION = "请运行 demo：跟我打个招呼"
 
 
 def committed_files(root: Path) -> list[Path]:
-    """The files git would commit under root: everything except the repository folder and what root/.gitignore
-    ignores. Its patterns as that file writes them: a name or a *-pattern matching at any depth, a trailing / for
-    a folder, a leading **/ for any depth, a leading / for the top, ! taking a file back; the last match wins. Tests
-    that look at "SoulRun's own files" use this, so a .venv or a scratch file on one machine never counts."""
+    """Source files for tests without requiring Git. Supports the pattern forms used by the root .gitignore.
+
+    It does not consult the index, local excludes or nested .gitignore files.
+    """
     import fnmatch
     rules = []
     for line in (root / ".gitignore").read_text(encoding="utf-8").splitlines():
@@ -25,19 +25,23 @@ def committed_files(root: Path) -> list[Path]:
         pattern = line[1:] if negate else line
         folder = pattern.endswith("/")
         pattern = pattern.rstrip("/")
-        anchored = pattern.startswith("/")
-        pattern = pattern.lstrip("/").removeprefix("**/")
-        rules.append((negate, folder, anchored, pattern))
+        anywhere = pattern.startswith("**/")
+        pattern = pattern.removeprefix("**/")
+        anchored = pattern.startswith("/") or (not anywhere and "/" in pattern)
+        components = tuple(pattern.lstrip("/").split("/"))
+        rules.append((negate, folder, anchored, components))
 
-    def ignored(parts: tuple[str, ...]) -> bool:
+    def ignored_entry(parts: tuple[str, ...], directory: bool) -> bool:
         result = False
         for negate, folder, anchored, pattern in rules:
-            names = parts[:1] if anchored else (parts[:-1] if folder else parts)
-            if folder and anchored and len(parts) == 1:
-                names = ()
-            if any(fnmatch.fnmatchcase(name, pattern) for name in names):
+            if (not folder or directory) and len(parts) >= len(pattern) and (not anchored or len(parts) == len(pattern)) \
+                    and all(fnmatch.fnmatchcase(name, pat)
+                            for name, pat in zip(parts[-len(pattern):], pattern, strict=True)):
                 result = not negate
         return result
+
+    def ignored(parts: tuple[str, ...]) -> bool:
+        return any(ignored_entry(parts[:i], True) for i in range(1, len(parts))) or ignored_entry(parts, False)
 
     return sorted(p for p in root.rglob("*") if p.is_file() and ".git" not in p.relative_to(root).parts
                   and not ignored(p.relative_to(root).parts))

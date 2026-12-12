@@ -15,7 +15,7 @@ import tempfile
 from dataclasses import dataclass
 from typing import Any
 
-from . import _engine
+from . import _engine, _records
 from .errors import SoulRunError, UsageError
 
 COMMANDS = {
@@ -106,13 +106,21 @@ def run(cmd: str, *, cache_dir=None, stdin: str | None = None, payload: Any = No
 
 
 def _cache_dir_in(forwarded: list[str]) -> str | None:
-    """The run folder an engine command line names, written --cache-dir DIR or --cache-dir=DIR; else None."""
+    """Use the named run for SDK output handling only when its cache flag is unambiguous."""
+    name = "--cache-dir"
+    located = None
     for i, arg in enumerate(forwarded):
-        if arg == "--cache-dir":
-            return forwarded[i + 1] if i + 1 < len(forwarded) else None
-        if arg.startswith("--cache-dir="):
-            return arg.split("=", 1)[1] or None
-    return None
+        flag, separator, value = arg.partition("=")
+        if flag == "--":
+            break
+        if flag == name:
+            if located is not None:
+                return None
+            located = value if separator else (forwarded[i + 1] if i + 1 < len(forwarded) else "")
+        elif flag.startswith("--") and name.startswith(flag):
+            # argparse can accept abbreviations. Let the native command own them.
+            return None
+    return located or None
 
 
 def passthrough(cmd: str, forwarded: list[str]) -> int:
@@ -128,13 +136,17 @@ def passthrough(cmd: str, forwarded: list[str]) -> int:
     cache_dir = None if sub_agent else _cache_dir_in(forwarded)
     if cache_dir is None:
         return subprocess.run(line).returncode
+    turn = _records.delivery_turn(cache_dir)
     done = subprocess.run(line, stdout=subprocess.PIPE)
     try:
         out = sys.stdout.buffer
         out.write(done.stdout)
         out.flush()
     except (OSError, ValueError, AttributeError) as exc:
-        return _not_printed(cmd, cache_dir, done, exc, printed="nothing")
+        return _not_printed(cmd, cache_dir, done, exc, printed="nothing", expected_turn=turn)
+    # Keep the native reply as-is if another SDK turn replaced the one that called this command.
+    if turn is None or _records.delivery_turn(cache_dir) != turn:
+        return done.returncode
     added: list[str] = []
     try:
         from . import _render, _screen, _slim
@@ -142,7 +154,7 @@ def passthrough(cmd: str, forwarded: list[str]) -> int:
         # the engine keeps what it prints under its cap (a model CLI keeps a longer output in a file); so does what follows
         room = _render.print_cap() - len(done.stdout)
         for make in (_slim.node_part, _screen.human_part):
-            text = make(cache_dir, reply, room=room - 1)
+            text = make(cache_dir, reply, room=room - 1, expected_turn=turn)
             if text:
                 added.append(text)
                 room -= 1 + len(text.encode("utf-8"))
@@ -153,7 +165,7 @@ def passthrough(cmd: str, forwarded: list[str]) -> int:
             out.write(("\n" + text).encode("utf-8"))
         out.flush()
     except (OSError, ValueError) as exc:
-        return _not_printed(cmd, cache_dir, done, exc, printed="the reply")
+        return _not_printed(cmd, cache_dir, done, exc, printed="the reply", expected_turn=turn)
     return done.returncode
 
 
@@ -164,7 +176,8 @@ def passthrough(cmd: str, forwarded: list[str]) -> int:
 REPLY_NOT_PRINTED = 74
 
 
-def _not_printed(cmd: str, cache_dir: str, done: subprocess.CompletedProcess, exc: BaseException, *, printed: str) -> int:
+def _not_printed(cmd: str, cache_dir: str, done: subprocess.CompletedProcess, exc: BaseException, *,
+                 printed: str, expected_turn: dict | None) -> int:
     import hashlib
     from datetime import datetime, timezone
     try:
@@ -174,31 +187,33 @@ def _not_printed(cmd: str, cache_dir: str, done: subprocess.CompletedProcess, ex
     note = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "cmd": cmd, "exit_code": done.returncode,
             "reply_status": status, "reply_bytes": len(done.stdout), "reply_sha256": hashlib.sha256(done.stdout).hexdigest(),
             "printed": printed, "error": f"{type(exc).__name__} {getattr(exc, 'errno', None) or ''}".strip(), "delivered": False}
-    where = _note_undelivered(cache_dir, note)
+    where = _note_undelivered(cache_dir, note, expected_turn=expected_turn) if expected_turn is not None else None
     with contextlib.suppress(OSError, ValueError, AttributeError):
         sys.stderr.write(f"soulrun: SOULRUN_REPLY_NOT_PRINTED - the reply of {cmd} ({len(done.stdout)} bytes, exit code "
-                         f"{done.returncode}) could not be printed ({note['error']}); printed before that: {printed}. The "
-                         f"engine kept its reply in the run's _work/replies/" + (f"; noted in {where}" if where else "") + "\n")
+                         f"{done.returncode}) could not be printed ({note['error']}); printed before that: {printed}."
+                         + (f" Delivery failure noted in {where}." if where else "") + "\n")
         sys.stderr.flush()
     with contextlib.suppress(OSError, ValueError, AttributeError):   # Python's own flush at exit must not fail on it again
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     return REPLY_NOT_PRINTED
 
 
-def _note_undelivered(cache_dir: str, note: dict):
-    """One line in <soulrun_cache_dir>/.soulrun/undelivered/<run>.jsonl; only for a run in a folder SoulRun keeps, best effort."""
-    from . import _records, _select
-    run = os.path.abspath(cache_dir)
-    runs, name = os.path.split(run)
-    root = os.path.dirname(runs)
-    notes = os.path.join(root, _select.NOTES_DIRNAME)
-    if os.path.basename(runs) != _select.CACHE_DIRNAME or not name.isdigit() or not os.path.isdir(notes):
-        return None
-    target = os.path.join(notes, _records.UNDELIVERED, f"{name}.jsonl")
+def _note_undelivered(cache_dir: str, note: dict, *, expected_turn: dict | None = None):
+    """Append delivery evidence to an active owned run, within its originating turn when known."""
+    owner = (_records.current_delivery_run(cache_dir, expected_turn, active_only=True)
+             if expected_turn is not None
+             else contextlib.nullcontext(_records.delivery_run_for_write(cache_dir, active_only=True)))
     try:
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        with open(target, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(note, ensure_ascii=False) + "\n")
-    except OSError:
+        with owner as run:
+            if run is None:
+                return None
+            notes = run.parent.parent / _records.SOULRUN_DIR
+            if not notes.is_dir():
+                return None
+            target = notes / _records.UNDELIVERED / f"{run.name}.jsonl"
+            target.parent.mkdir(exist_ok=True)
+            with target.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(note, ensure_ascii=False) + "\n")
+            return str(target)
+    except (OSError, RuntimeError, SoulRunError, ValueError):
         return None
-    return target

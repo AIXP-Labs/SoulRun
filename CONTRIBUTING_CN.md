@@ -10,9 +10,9 @@
 >
 > 此政策未来会重新审视。
 
-> **阶段状态（V1.0.1）**
+> **阶段状态（V1.0.2）**
 >
-> SoulRun 当前版本：V1.0.1，尚未发布的维护候选；带着的引擎仍为1.0.0。下方流程描述的是**目标**开发模型。初期决策由 AIXP Labs 核心维护者做出；社区讨论窗口将随贡献者基数增长而扩大。
+> SoulRun 当前版本：V1.0.2，见[变更记录](CHANGELOG.md#102---released-2026-12-12)；内置引擎版本为 1.0.3。下方流程描述的是**目标**开发模型。初期决策由 AIXP Labs 核心维护者做出；社区讨论窗口将随贡献者基数增长而扩大。
 
 ## 如何贡献
 
@@ -21,9 +21,10 @@
 - 使用 [GitHub Issues](https://github.com/AIXP-Labs/SoulRun/issues) 报告 bug、提议功能或建议新示例
 - 安全漏洞按 [SECURITY.md](SECURITY.md) 写的方式私下报告，不要发在公开的 issue 里
 - 附 `soulrun --version` 的输出（SoulRun 和引擎的版本）、OS、宿主和模型 CLI 工具的版本
-- 运行起不来时附 `soulrun --doctor --json` 的输出；贴出来之前检查里面有没有私人的目录名
+- 运行起不来时在本机执行 `soulrun --doctor --json`，仅分享失败检查的名称、状态和匿名化错误类别。
+  不公开原始诊断、日志、JUnit 报告、路径或会话标识。
 - 提供最小复现步骤
-- AISOP / AIAP / AISP 相关问题请引用相关的 `.aisop.json` 文件
+- AISOP / AIAP / AISP 相关问题仅引用已公开的程序，或提供合成示例
 - 不要附 `soulrun_cache_dir` 里的运行数据：里面是用户自己说的话
 
 ### 讨论驱动开发
@@ -114,6 +115,9 @@ python tools/check_docs.py
 python -m pytest -rs
 ```
 
+复现 Windows CI 时，源码和安装态都用 `python -m pytest -rs -n 3 --dist=load --maxschedchunk=4`。
+Ubuntu 串行执行。保持单项超时不变。
+
 SoulRun 自己代码的覆盖率（配置在 `pyproject.toml`：`src/soulrun`，不含引擎）：`python -m coverage run -m pytest`，
 再 `python -m coverage report`。这样量不到 `tools/` 下的工具：配置只包含 `src/soulrun`，而且有几组工具的测试是把仓库复制到
 临时目录、在另一个进程里运行工具。
@@ -125,12 +129,16 @@ python -m pip install -e ".[release]"
 python -m build
 python tools/check_dist.py
 python -m twine check --strict dist/*
-python -m venv <干净环境>                                                       # 一个干净的环境
-<干净环境>/bin/python -m pip install "dist/soulrun-<version>-py3-none-any.whl[dev]"   # 安装包和它的测试工具
-<干净环境>/bin/soulrun --version
-<干净环境>/bin/soulrun --verify-engine
-SOULRUN_TEST_INSTALLED=1 <干净环境>/bin/python -m pytest -rs                    # Windows 上把 bin/ 换成 Scripts/
+check=$(mktemp -d) || exit 1
+python -m venv "$check"
+"$check/bin/python" -m pip install "dist/soulrun-1.0.2-py3-none-any.whl[dev]"
+"$check/bin/python" -m soulrun --version
+"$check/bin/python" -m soulrun --verify-engine
+SOULRUN_TEST_INSTALLED=1 "$check/bin/python" -m pytest -rs
 ```
+
+这组 Bash 命令要求构建前 `dist/` 为空。PowerShell 写法见[安装指南](INSTALL.md)第七节，将其中的 `release-dist/`
+替换成 `dist/`。每步失败都应停止，wheel 文件名应与本次构建一致。
 
 下面任何一种情况，`tools/check_dist.py` 都会报错：wheel 里带了 SoulRun 自己的文件和引擎文件以外的东西，或者带的引擎文件
 不正好是清单里「随包安装」的那一批（每个都对得上记下的 SHA-256）；出现了运行时依赖；安装包里有缓存、运行数据或存放密钥的
@@ -198,4 +206,4 @@ Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.1. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.2. www.soulrun.dev

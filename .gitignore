@@ -5,6 +5,8 @@ __pycache__/
 dist/
 build/
 *.egg
+*.whl
+soulrun-*.tar.gz
 release-dist/
 release-dist-*/
 
@@ -24,8 +26,10 @@ env/
 *.swp
 *.swo
 
-# Claude Code local config
+# Local agent profiles
 .claude/
+.claude.json
+.claude.json.backup*
 .codex/
 .gemini/
 .opencode/
@@ -34,25 +38,44 @@ env/
 # Local authentication stores, not public examples such as examples/aws or .aws.example
 .ssh/
 .aws/
+.azure/
+.kube/
+.docker/
+.git-credentials
+**/.config/git/credentials
+**/.config/gcloud/
+**/.config/gh/
 
 # Environment (contains secrets)
 **/.env
 **/.env.*
 !**/.env.example
+.envrc
+.envrc.local
 .pypirc
+.npmrc
 .netrc
 _netrc
 auth.json
+auth.json.bak
 credentials.json
+credentials.json.bak
+application_default_credentials.json
+service-account.json
 *.pem
 *.key
 *.p12
 *.pfx
 id_rsa
+id_dsa
 id_ed25519
+id_ed25519_sk
 id_ecdsa
+id_ecdsa_sk
 *.log
+*.log.[0-9]*
 *.private.*
+.private-evidence/
 
 # OS
 .DS_Store
@@ -67,12 +90,33 @@ desktop.ini
 .coverage.*
 coverage.xml
 coverage.json
+junit.xml
+junit-*.xml
+junit_*.xml
+junit.*.xml
+pytest-report.xml
+pytest-report-*.xml
+pytest-report_*.xml
+pytest-report.*.xml
 htmlcov/
 
 # Run data: never part of the repository
 **/.soulrun_cache/
 **/.execution_cache/
 **/.soulrun/
+soulrun-answer-*.txt
+soulrun-message-*/
+
+# SQLite sidecars may contain live rows. Keep neutral source fixtures visible.
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
 
 # The engine a newer one replaced (tools/upgrade_engine.py keeps it here, on this machine only)
 .engine_backups/
