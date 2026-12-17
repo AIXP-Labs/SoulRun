@@ -185,7 +185,7 @@ def prefix_record(store, index, entry, visit):
     return cache, records[0]
 
 
-def attach(store, index, program, entry, visit, reply):
+def attach(store, index, program, entry, visit, reply, *, ordered_gates=False, ordered_step=None):
     from . import engine_core as ec
     from . import contracts as _contracts
     view = ec._view_for(program, entry)
@@ -224,16 +224,18 @@ def attach(store, index, program, entry, visit, reply):
                     accepted=', '.join(reply['node_facts']['accepted_keys']))
         prefix_view = pre_view(view,program,entry)
         reply['delivery_obligations'] = ec.delivery_obligations.obligations(prefix_view)
-        reply['gate'].update(ec._gate_summary(prefix_view['gate_sources']))
+        # Ordered calls already reflect the accepted pauses, not just the last answer.
+        if not ordered_gates:
+            reply['gate'].update(ec._gate_summary(prefix_view['gate_sources']))
         skeleton = reply['payload_skeleton']
-        unanswered = reply['gate']['required'] and not reply['input_authority'].get('gate_answer')
+        unanswered = reply['gate']['required'] and (ordered_gates or not reply['input_authority'].get('gate_answer'))
         reply['module_execution']['submission_kind'] = 'PAUSE_GATE' if unanswered else 'ENTER_MODULE'
         if unanswered:
             skeleton.pop('module_control', None)
             keys = [s['key'] for s in view['steps']]
             positions = [keys.index(g['step']) if g.get('step') in keys else 0
                          for g in prefix_view['gate_sources'] if g.get('required')]
-            stop = min(positions, default=0)
+            stop = keys.index(ordered_step) if ordered_step else min(positions, default=0)
             done = [key for key in plan['pre_steps'] if keys.index(key) < stop]
             skeleton['steps'] = dict(done=done, remaining=[key for key in keys if key not in done], not_applicable=[])
             reply['deferred_step_keys'] = skeleton['steps']['remaining']
@@ -256,7 +258,8 @@ def attach(store, index, program, entry, visit, reply):
         if observed:
             reply['module_execution']['cache_binding'] = observed['binding']
         suffix_view = post_view(store,index,program,entry,visit,view)
-        reply['gate'].update(ec._gate_summary(suffix_view['gate_sources']))
+        if not ordered_gates:
+            reply['gate'].update(ec._gate_summary(suffix_view['gate_sources']))
         reply['delivery_obligations'] = ec.delivery_obligations.obligations(suffix_view)
         if prefix.get('gate_answer'):
             reply['module_execution']['pre_gate_answer'] = prefix['gate_answer']
@@ -347,7 +350,7 @@ def child_context(store, index, program, frame):
     context = {}
     accepted = ec._frame_children(index, frame['parent'], frame['parent_visit'])
     for key, state in sorted(accepted, key=lambda row: row[1].get('order') or 0):
-        if state.get('status') not in ('COMMITTED', 'DEGRADED', 'FAILED'):
+        if state.get('status') not in ('COMMITTED', 'DEGRADED'):
             continue
         name = key.partition('@')[0]
         entry = ec._catalog_entry(index, name)

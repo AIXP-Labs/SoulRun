@@ -7,6 +7,7 @@ whole does not fit, the program is left out and a marker names the file.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -71,6 +72,14 @@ def for_shell(ctx) -> tuple[str, Path | None]:
     program form: first the program block gives way to a marker, then over-long lines are shortened."""
     if ctx.kind == "guide" or not ctx.cache_dir:
         return ctx.text, None
+    answer = ctx.data.get("gate_answer") or {}
+    if answer.get("status") == "REJECTED":
+        # This notice is CLI-only. Keep the SDK policy blocks unchanged, even on a size fallback.
+        hint = _engine.load("lib.gate_reply").NO_INPUT_HINT
+        if answer.get("answer_hint") == hint:
+            notice = "[REPLY REJECTED]\n" + hint + " The question is still pending. Do not resubmit automatically."
+            blocks = (_blocks.join([ctx.blocks[0], notice]), *ctx.blocks[1:])
+            ctx = replace(ctx, blocks=blocks, text=_blocks.join(list(blocks)))
     saved = save_full(ctx)
     if size(ctx.text) <= print_cap():
         return ctx.text, saved

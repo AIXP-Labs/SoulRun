@@ -86,6 +86,10 @@ class ExpressionError(ValueError):
     """Invalid or unevaluable §6.11 expression."""
 
 
+class UnsupportedExpression(ExpressionError):
+    """Legacy extension outside the portable expression grammar."""
+
+
 # ---------------------------------------------------------------------------
 # Document shape (AISOP §1–§3)
 # ---------------------------------------------------------------------------
@@ -934,12 +938,12 @@ def scan_gate_sources(described: dict) -> list[dict]:
 _TOKEN_RE = re.compile(
     r"\s*(?:(\|\||&&|==|!=|>=|<=|[><!()])"
     r"|('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
-    r"|(-?\d+(?:\.\d+)?)"
+    r"|(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
     r"|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*))"
 )
 
 
-def _tokenize(expr: str) -> list[tuple[str, str]]:
+def _tokenize(expr: str) -> list[tuple[str, object]]:
     tokens, pos = [], 0
     while pos < len(expr):
         if expr[pos].isspace():
@@ -952,18 +956,48 @@ def _tokenize(expr: str) -> list[tuple[str, str]]:
         if op is not None:
             tokens.append(("op", op))
         elif string is not None:
-            tokens.append(("str", string[1:-1]))
+            if string.startswith("'"):
+                body = re.sub(r'\\.|"', lambda m: {"\\'": "'", '"': '\\"'}.get(m[0], m[0]), string[1:-1])
+                string = '"' + body + '"'
+            try:
+                value = json.loads(string)
+                value.encode("utf-8")
+            except ValueError as exc:
+                raise ExpressionError("invalid string literal") from exc
+            tokens.append(("str", value))
         elif number is not None:
-            tokens.append(("num", number))
+            try:
+                tokens.append(("num", _checked_value(json.loads(number))))
+            except ValueError as exc:
+                raise ExpressionError("invalid numeric literal") from exc
         else:
             tokens.append(("ident", ident))
         pos = m.end()
     return tokens
 
 
+def _checked_value(value):
+    if type(value) in (int, float) and not abs(value) <= 9007199254740991:
+        raise ExpressionError("number outside the portable range")
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeError as exc:
+            raise ExpressionError("invalid string data") from exc
+    return value
+
+
+def _boolean(value):
+    if type(value) is not bool:
+        raise ExpressionError("expected a boolean")
+    return value
+
+
 class _Evaluator:
-    def __init__(self, tokens, context):
+    def __init__(self, tokens, context, observe, legacy_equality):
         self.tokens, self.context, self.pos = tokens, context, 0
+        self.observe = observe
+        self.legacy_equality = legacy_equality
 
     def peek(self):
         return self.tokens[self.pos] if self.pos < len(self.tokens) else (None, None)
@@ -978,83 +1012,96 @@ class _Evaluator:
         if tok != ("op", op):
             raise ExpressionError(f"expected {op!r}")
 
-    def parse_or(self):
-        left = self.parse_and()
+    def parse_or(self, run):
+        left = self.parse_and(run)
         while self.peek() == ("op", "||"):
             self.take()
-            right = self.parse_and()
-            left = bool(left) or bool(right)
+            read = run and not _boolean(left)
+            right = self.parse_and(read)
+            if read:
+                left = _boolean(right)
         return left
 
-    def parse_and(self):
-        left = self.parse_not()
+    def parse_and(self, run):
+        left = self.parse_cmp(run)
         while self.peek() == ("op", "&&"):
             self.take()
-            right = self.parse_not()
-            left = bool(left) and bool(right)
+            read = run and _boolean(left)
+            right = self.parse_cmp(read)
+            if read:
+                left = _boolean(right)
         return left
 
-    def parse_not(self):
-        if self.peek() == ("op", "!"):
-            self.take()
-            return not bool(self.parse_not())
-        return self.parse_cmp()
-
-    def parse_cmp(self):
-        left = self.parse_primary()
+    def parse_cmp(self, run):
+        left = self.parse_unary(run)
         kind, op = self.peek()
-        if kind == "op" and op in ("==", "!=", ">", "<", ">=", "<="):
-            self.take()
-            right = self.parse_primary()
-            if op == "==":
-                return left == right
-            if op == "!=":
-                return left != right
-            if left is None or right is None or isinstance(left, bool) or isinstance(right, bool):
-                raise ExpressionError(f"ordering comparison on null/boolean: {left!r} {op} {right!r}")
-            try:
-                return {">": left > right, "<": left < right,
-                        ">=": left >= right, "<=": left <= right}[op]
-            except TypeError as exc:
-                raise ExpressionError(str(exc)) from exc
-        return left
+        if kind != "op" or op not in ("==", "!=", ">", "<", ">=", "<="):
+            return left
+        self.take()
+        right = self.parse_unary(run)
+        if not run:
+            return None
+        numbers = type(left) in (int, float) and type(right) in (int, float)
+        if op in ("==", "!="):
+            if type(left) is type(right) and isinstance(left, (dict, list)):
+                raise ExpressionError("container equality is not defined")
+            equal = (numbers or type(left) is type(right) or self.legacy_equality) and left == right
+            return equal if op == "==" else not equal
+        if not numbers:
+            raise ExpressionError("ordering requires numbers")
+        return {">": left > right, "<": left < right, ">=": left >= right, "<=": left <= right}[op]
 
-    def parse_primary(self):
+    def parse_unary(self, run):
         kind, value = self.take()
+        if kind == "op" and value == "!":
+            operand = self.parse_unary(run)
+            return not _boolean(operand) if run else None
         if kind == "op" and value == "(":
-            inner = self.parse_or()
+            inner = self.parse_or(run)
             self.expect_op(")")
             return inner
-        if kind == "str":
+        if kind in ("str", "num"):
             return value
-        if kind == "num":
-            return float(value) if "." in value else int(value)
         if kind == "ident":
-            if value in ("null", "None"):
+            if self.peek() == ("op", "("):
+                raise UnsupportedExpression("function call")
+            if not run:
                 return None
-            if value in ("true", "True"):
-                return True
-            if value in ("false", "False"):
-                return False
-            return self.resolve(value)
+            literals = {"null": None, "true": True, "false": False}
+            if value in literals:
+                return literals[value]
+            result = resolve_expression_path(self.context, value)
+            if self.observe:
+                self.observe(value, result)
+            return result
         raise ExpressionError("unexpected end of expression" if kind is None else f"unexpected token {value!r}")
 
-    def resolve(self, dotted: str):
-        obj = self.context
-        for part in dotted.split("."):
-            if isinstance(obj, dict) and part in obj:
-                obj = obj[part]
-            else:
-                raise ExpressionError(f"Undefined variable: {dotted}")
-        return obj
+
+def resolve_expression_path(context, dotted):
+    obj = context
+    for part in dotted.split("."):
+        if not isinstance(obj, dict):
+            raise ExpressionError("member access requires an object")
+        if part not in obj:
+            raise ExpressionError(f"Undefined variable: {dotted}")
+        obj = obj[part]
+    return _checked_value(obj)
 
 
-def eval_expression(expr: str, context: dict | None = None):
-    """Evaluate a §6.11 expression deterministically. Raises ExpressionError on invalid input."""
-    evaluator = _Evaluator(_tokenize(expr.strip()), context or {})
+def eval_expression(expr: str, context: dict | None = None, *, observe=None, legacy_equality=False):
+    """Validate the whole expression, then visit only the required operands."""
+    if context is not None and not isinstance(context, dict):
+        raise ExpressionError("expected an object context")
+    evaluator = _Evaluator(_tokenize(expr.strip()), context or {}, observe, legacy_equality)
     if not evaluator.tokens:
         raise ExpressionError("empty expression")
-    result = evaluator.parse_or()
-    if evaluator.pos != len(evaluator.tokens):
-        raise ExpressionError("trailing tokens in expression")
-    return result
+    try:
+        evaluator.parse_or(False)
+        if evaluator.pos != len(evaluator.tokens):
+            if evaluator.peek() in (("ident", "in"), ("ident", "or"), ("ident", "and")):
+                raise UnsupportedExpression("non-portable operator")
+            raise ExpressionError("trailing tokens in expression")
+        evaluator.pos = 0
+        return _boolean(evaluator.parse_or(True))
+    except RecursionError as exc:
+        raise ExpressionError("expression nesting is too deep") from exc

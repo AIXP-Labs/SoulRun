@@ -16,9 +16,10 @@ authoritative when several documents describe the same behavior.
 | Governance, versioning, and Axiom 0 | [`GOVERNANCE.md`](../GOVERNANCE.md) and [`CODE_OF_CONDUCT.md`](../CODE_OF_CONDUCT.md) |
 | Why SoulRun is built the way it is | [`guide/01-design.md`](guide/01-design.md) |
 | SoulBot on SoulRun: how its agents and host are wired, and the rules a host keeps | [`guide/02-soulbot-integration.md`](guide/02-soulbot-integration.md) |
-| Host examples | [`examples/README.md`](../examples/README.md) |
+| Try one turn without a model, then connect an optional model | [Local example](../examples/README.md#try-the-local-example-first), [SoulACP example](../examples/README.md#optional-connect-a-model) |
+| A question is pending or a reply was rejected | [Continuing a run](../README.md#continuing-a-run), [display and answer](../examples/README.md#display-and-answer-a-question) |
 | Release history | [`CHANGELOG.md`](../CHANGELOG.md) |
-| SDK 1.0.3 / engine 1.0.3: local scope and upgrade rules | [English](../README.md#soulrun-103-local-qualification), [中文](../README_CN.md#soulrun-103-本地验收范围), [changes](../CHANGELOG.md#103---released-2026-12-12), [upgrade](../CHANGELOG.md#102---released-2026-12-12) |
+| SDK 1.0.4 / engine 1.0.4: local scope and upgrade rules | [English](../README.md#soulrun-104-local-qualification), [中文](../README_CN.md#soulrun-104-本地验收范围), [changes](../CHANGELOG.md#104---released-2026-12-16), [upgrade](../CHANGELOG.md#102---released-2026-12-12) |
 | Earlier 1.0.1 record: local tests, skips, inheritance and untested scope | [English](../README.md#soulrun-101-local-qualification) and [中文](../README_CN.md#soulrun-101-本地验收范围) |
 | V1.0.0 release notes: the engine it carries, the results verified for it, and what it does not claim | [`release-1.0.0.md`](release-1.0.0.md) |
 | Dated runtime/artifact evidence, skip accounting, inherited cases and untested paths (English and Chinese) | [`verification-1.0.0.md`](verification-1.0.0.md) |
@@ -46,7 +47,9 @@ Documentation summarizes executable contracts; it does not replace them.
 | The fixed text the model reads | `src/soulrun/_agent_text.py` (the entry-path form's wording - the interruption notes, the entry block, the assertions and the opening instruction - lifted from SoulBot's agent template by `tools/port_agent_text.py`); `src/soulrun/_blocks.py` (the context block, re-implemented line for line from that template's code, and the slim form's own entry block, assertion and opening instruction); the lines after engine replies in `src/soulrun/_slim.py` and `src/soulrun/_screen.py` |
 | The slim engine program | `src/soulrun/engine_node.aisop.json` (generated from the engine) |
 | The business program handed to the model (`soulrun --program`) | `src/soulrun/_program.py` |
-| The complete execution report for hosts (`soulrun --report`) | `src/soulrun/_report.py` |
+| Where a message file goes and how CLI text is saved | `src/soulrun/_message_file.py` and `src/soulrun/_render.py` |
+| Public blocks (`--expand`) and paged reports (`--report`) | `src/soulrun/_screen.py` and `src/soulrun/_report.py` |
+| Package description and link conversion | `README.md` and `tools/pypi_readme.py` |
 | What the wheel and the source archive may hold | `tools/check_dist.py` |
 | The privacy rules the documentation and package checks share | `tools/privacy_rules.py` |
 
@@ -65,7 +68,7 @@ Contract changes need their own review; add regression coverage for executable f
   In the host interpreter, use `python -m soulrun --version` for labels and `python -m soulrun --verify-engine`
   for local integrity. Compare `installed_digest_now` from `python -m soulrun --engine-info` with the trusted
   engine digest for the intended build. The engine README, NOTICE, agent-card description and part of the AIAP prose
-  still mention older builds. The project version fields identify engine `1.0.3`. `AIAP V1.0.0` denotes
+  still mention older builds. The project version fields identify engine `1.0.4`. `AIAP V1.0.0` denotes
   the protocol, not the SDK or engine version. Keep `agent_card.json` with the verified resources.
 - `src/soulrun/guide.txt` is the standalone guide shipped to callers, not generated from `GUIDE.md`.
   Editing the maintainer guide does not silently update the installed guide.
@@ -93,8 +96,13 @@ Run from the repository root:
 
 ```bash
 python tools/check_docs.py
-python -m pytest tests/test_docs.py
+python -m pytest -q tests/test_docs.py tests/test_readme_alignment.py tests/test_readme_footer_inputs.py tests/test_examples.py tests/test_project_metadata.py
 ```
+
+Also check `tests/test_one_call.py` and `tests/test_cli.py` for changes to the installed guide, and
+`tests/test_message_input_reentry.py` for instructions about typed answers. Verify the installed copy
+with a [fresh wheel environment](../INSTALL.md#七构建与产物验证) before release.
+
 
 `check_docs.py` scans SoulRun's own Markdown (everything outside the
 engine, run data, kept engines, and build output). It validates UTF-8, relative
@@ -139,9 +147,10 @@ Before merging documentation changes:
 | 治理、版本号与公理 0 | [`GOVERNANCE.md`](../GOVERNANCE.md) 与 [`CODE_OF_CONDUCT.md`](../CODE_OF_CONDUCT.md) |
 | SoulRun 为什么这样做 | [`guide/01-design.md`](guide/01-design.md) |
 | SoulBot 接 SoulRun：代理和宿主怎样接、宿主要守的规矩 | [`guide/02-soulbot-integration.md`](guide/02-soulbot-integration.md) |
-| 宿主示例 | [`examples/README.md`](../examples/README.md) |
+| 先在本地跑一轮，再按需接入模型 | [不用模型](../examples/README.md#try-the-local-example-first)、[接入 SoulACP](../examples/README.md#optional-connect-a-model) |
+| 正在等待用户或答复未被接收 | [接着一场运行](../README_CN.md#接着一场运行)、[展示和答题](../examples/README.md#display-and-answer-a-question) |
 | 发布历史 | [`CHANGELOG.md`](../CHANGELOG.md) |
-| SDK 1.0.3 / 内核 1.0.3：本地范围和升级规则 | [English](../README.md#soulrun-103-local-qualification)、[中文](../README_CN.md#soulrun-103-本地验收范围)、[变更记录](../CHANGELOG.md#103---released-2026-12-12)、[升级](../CHANGELOG.md#102---released-2026-12-12) |
+| SDK 1.0.4 / 内核 1.0.4：本地范围和升级规则 | [English](../README.md#soulrun-104-local-qualification)、[中文](../README_CN.md#soulrun-104-本地验收范围)、[变更记录](../CHANGELOG.md#104---released-2026-12-16)、[升级](../CHANGELOG.md#102---released-2026-12-12) |
 | 较早的 1.0.1 记录：本地测试、跳过、继承与未验范围 | [English](../README.md#soulrun-101-local-qualification)与[中文](../README_CN.md#soulrun-101-本地验收范围) |
 | V1.0.0 发布说明：带着的引擎、为它验证过的结果、它不声称的东西 | [`release-1.0.0.md`](release-1.0.0.md) |
 | 带日期的运行头/制品证据、skip核算、继承用例和未验路径（中英） | [`verification-1.0.0.md`](verification-1.0.0.md) |
@@ -169,7 +178,9 @@ Before merging documentation changes:
 | 模型读到的固定文字 | `src/soulrun/_agent_text.py`（入口路径形式的文字——中断提醒段、入口段、断言段和开场指令——由 `tools/port_agent_text.py` 取自 SoulBot 的代理模板）；`src/soulrun/_blocks.py`（上下文段，照那个模板的代码逐行重写；以及简装形式自己的入口段、断言段和开场指令）；引擎回复后附的那几行在 `src/soulrun/_slim.py`、`src/soulrun/_screen.py` |
 | 简装引擎程序 | `src/soulrun/engine_node.aisop.json`（从引擎生成） |
 | 交给模型的业务程序（`soulrun --program`） | `src/soulrun/_program.py` |
-| 给宿主的完整执行报告（`soulrun --report`） | `src/soulrun/_report.py` |
+| 消息文件去向和命令行正文保存 | `src/soulrun/_message_file.py` 和 `src/soulrun/_render.py` |
+| 公开块（`--expand`）和执行报告分页（`--report`） | `src/soulrun/_screen.py` 和 `src/soulrun/_report.py` |
+| 包长说明和链接转换 | `README.md` 和 `tools/pypi_readme.py` |
 | wheel 和源码包里允许有什么 | `tools/check_dist.py` |
 | 文档检查和安装包检查共用的隐私规则 | `tools/privacy_rules.py` |
 
@@ -184,7 +195,7 @@ Before merging documentation changes:
   保留规范字节并不豁免随包文字的隐私审查。用宿主实际使用的解释器执行 `python -m soulrun --version` 核对版本，
   用 `python -m soulrun --verify-engine` 核对本地完整性。再将 `python -m soulrun --engine-info` 中的
   `installed_digest_now` 与目标构建的可信内核摘要比对。内核 README、NOTICE、代理卡描述和 AIAP 的部分正文仍提到旧构建。
-  项目版本字段对应内核 `1.0.3`，`AIAP V1.0.0` 是协议版本，不是 SDK 或内核版本。
+  项目版本字段对应内核 `1.0.4`，`AIAP V1.0.0` 是协议版本，不是 SDK 或内核版本。
   `agent_card.json` 属于受校验的内核资源，须完整保留。
 - `src/soulrun/guide.txt` 是随包交给调用者的独立使用说明，不是从 `GUIDE.md` 生成。改维护指南不会悄悄更新已装说明。
   它的格式占位符、无参CLI/SDK实际输出也要测试；摘要应符合当前送达/授权规则，文档审查不授权改变那些规则。
@@ -204,8 +215,12 @@ Before merging documentation changes:
 
 ```bash
 python tools/check_docs.py
-python -m pytest tests/test_docs.py
+python -m pytest -q tests/test_docs.py tests/test_readme_alignment.py tests/test_readme_footer_inputs.py tests/test_examples.py tests/test_project_metadata.py
 ```
+
+随包说明有变时加验 `tests/test_one_call.py` 和 `tests/test_cli.py`；涉及打字答题时加验 `tests/test_message_input_reentry.py`。
+发布前还须在[全新 wheel 环境](../INSTALL.md#七构建与产物验证)中核对安装后的内容。
+
 
 `check_docs.py` 扫描 SoulRun 自己的 Markdown（引擎、运行数据、保留的旧引擎和构建输出之外的全部），检查 UTF-8、相对文件、
 Markdown 锚点、代码围栏闭合、Python 围栏语法、本机绝对路径、高风险凭据形态及 SoulRun 自己的地址和示例占位地址以外的电子邮件地址。

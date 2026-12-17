@@ -3,6 +3,7 @@ SoulRun {version} - runs AISOP programs (AIAP packages and AISP skills); engine 
 ONE CALL
   Python:        import soulrun; ctx = soulrun(user_message="...")
   Command line:  soulrun --user-message-file <file>      (or --user-message-stdin)
+  SoulRun prepares a turn; it does not call a model. The host supplies tools and displays replies.
   Nothing given: this guide. Nothing is created.
   No words, one program named (aiap= or aisp=): that program is run. A program that needs words asks the
                human for them; never make words up. No words, both aiap= and aisp=: the human is asked which
@@ -23,7 +24,8 @@ WHAT COMES BACK
                           To continue or end it, return to its original environment. If unavailable, keep
                           the old run and use a new conversation for new work.
              "guide"      this text.
-  ctx.text        everything the model needs for this turn.
+  ctx.text        instructions or local text, depending on ctx.kind and ctx.doubt. For a model turn,
+                  send the opening instruction, the turn text and the user's actual words.
   ctx.cache_dir   the run this turn belongs to.
   ctx.entry_mode  how the message was classified (fresh, resume, recovery, terminal, ...).
   ctx.program_form  for a run: "slim" (the default: ctx.text holds what the turn starts with of the engine
@@ -36,9 +38,15 @@ WHAT COMES BACK
                   interruption keeps the slim form: follow the note first.
 
 CONTINUING
-  When the reply ends at a question, wait for the human, then call again with the answer as
-  user_message and the same session_id. The engine recognises the answer.
-  Never answer a question on the human's behalf.
+  For a pre-run question (ctx.doubt), follow the chosen option's action above.
+  For a pending gate, show its exact menu, wait for the human, then call again with the actual
+  answer as user_message and the same session_id, agent folder and cache root. Answer one gate at
+  a time. A reply to a clarification is not permission for the next action.
+  Free-text input needs a delivery receipt for this question. Exit code 0 or entry_mode=resume
+  does not mean an answer took effect. If the CLI reports [REPLY REJECTED] for missing delivery,
+  show the current menu through a host that records display, then ask again. Do not replay the input.
+  Numbered choices keep their menu actions. Use a host's native input control for literal digits
+  or an explicit empty string. Never answer a question on the human's behalf.
 
 ARGUMENTS (all optional)
   session_id   which conversation the message belongs to. Not given: one conversation per agent folder
@@ -83,14 +91,14 @@ FOR HOSTS (from soulrun import host)
   An unresolved reference stays in the text. Do not report a menu delivered on the strength of a
   placeholder. Wait for successful display. If you do not store a transcript, pass
   response_persisted=False to after_turn; this does not prevent delivery recording.
-  Every turn: a text_only turn without ctx.doubt goes to the model too. The model writes every public block
-  as one reference line; show the human host.expand_refs(reply, cache_dir=ctx.cache_dir), then call
-  host.after_turn(cache_dir, reply) - it also marks a shown question's menu delivered, and the engine
-  takes no answer to a question asked after a Stop, a restart or a broken connection before that, nor to
-  a gate in a run before its menu is written (an engine stop's only when the main conversation is served
-  it, a business gate's a sub-agent paused at when the main conversation is served it - it calls next-node
-  before presenting that gate, in any host) or its delivery recorded. A sub-agent return report does not write
-  its menu or mark it delivered: the main conversation's next step shows it first.
+  For a model turn (including text_only without ctx.doubt), first check access to the referenced
+  runs. Display host.expand_refs(reply, cache_dir=ctx.cache_dir). After successful display and
+  storage, call host.after_turn(ctx.cache_dir, reply) once. A session ID is not authentication.
+  After a Stop, restart, disconnect or execution fault, record delivery before taking an answer.
+  If the host itself displays a recovery question from host.open_question, mark only that question
+  delivered with its current question_id. This is not a receipt for arbitrary business gates.
+  For a business gate reached by a sub-agent, the main conversation calls next-node before
+  presenting the gate. A sub-agent return report does not write its menu or prove delivery.
   Sub-agent reports are diagnostic, not proof of original-child identity. When identity cannot be established,
   require explicit permission for a new agent to continue recorded work. Only an execute choice grants it.
   Cancel and terminate keep their kind and label and grant no replacement; pause does not consume the business
@@ -111,16 +119,19 @@ FOR HOSTS (from soulrun import host)
   host.runner_recovery(host.RecoveryRequest(...))   after a broken connection to the model
   host.engine("<module>")         any engine module, for hosts that already call one by name
   host.system_prompt(form)        the opening instruction for a form, before any call (after one: ctx.system_prompt)
-  host.program_view(cache_dir, node=..., field=...)   what soulrun --program prints
-  host.execution_report(link, cache_dir=...)   the complete execution report behind the engine-report: link
-                                  that ends its block (soulrun --report <link> --cache-dir <run>)
+  host.program_view(cache_dir, node=...)      one node; use field=... instead for a field
+  host.execution_report(link, cache_dir=..., session_id=...)   one page of an execution report
+  soulrun --report <link> --cache-dir <run> --session-id <id>
+               Check status=OK on each page. Pass next_offset as --offset until it is null.
+               complete means the whole report is in one response, not that this is the last page.
   None of these creates soulrun_cache_dir; the first run does.
 
 ENGINE COMMANDS
   soulrun(cmd="<name>", cache_dir=...)        command line: soulrun --cmd <name> --cache-dir <dir> ...
-               (every other argument goes to the engine tool; its output and exit code are the tool's - except
-               that SoulRun's own usage errors exit 2, and a reply SoulRun could not print exits 74:
-               SOULRUN_REPLY_NOT_PRINTED)
+               Do not combine --cmd with a user message. SoulRun keeps --json for error reporting
+               (next-node also accepts it); every other argument goes to the engine tool.
+               The tool's exit code is returned. SoulRun usage errors exit 2. If the reply could
+               not be printed (74, SOULRUN_REPLY_NOT_PRINTED), check the run before retrying.
   Names: {commands}
   user_message and cmd cannot be given together.
   In a slim turn the command line prints the engine's reply whole and first, then [SOULRUN ENGINE NODE: <names>]
@@ -130,7 +141,8 @@ ENGINE COMMANDS
                such as node_execution_contract, or a function such as NodeLoop)
   On a command line no host program shows the human the blocks the engine names by reference lines: you do.
   After each reply SoulRun prints their text under [SOULRUN FOR THE HUMAN]; print it on the screen, in full.
-  soulrun --expand <reference> --cache-dir <run>     one block's text on request
+  soulrun --expand <reference> --cache-dir <run>     a public block; follow any --offset hint
+               with the same references. Showing output to a model is not delivery to a person.
   With a run, SoulRun tries to move --user-message-file into the run's folder;
   if the move fails, the file can remain at its original path. Use standard input or a private
   file outside the cache root. If only that file blocks first use of the root, the CLI can move
@@ -162,9 +174,9 @@ RULES THAT NO COMMAND ENFORCES FOR YOU
   - A question for the human is shown as written; then stop and wait.
   - Do the node the engine serves, nothing else; fix exactly what a refusal names.
   - Write only where the engine tells you to.
-  - Never open an engine or program file with a file tool or a shell read: in the slim form everything in
-    them comes through soulrun (--cmd for the engine's tools and, after their replies, the engine program's
-    parts; --program for the business program).
+  - In the slim form, use soulrun instead of opening engine or program files with a file tool or a
+    shell read. Use --cmd for the engine's tools and the engine instructions after their replies;
+    use --program for the business program. Follow this turn's instructions if the form changes.
 
 PRIVACY
   SoulRun does not encrypt run data. Messages, answers, reports, tool output and terminal history may contain

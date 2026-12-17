@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tomllib
 
 import pytest
 
@@ -11,6 +12,24 @@ from helpers import committed_files
 
 
 PRIVATE_INPUTS = (
+    'local/pip.ini.backup', 'nested/.pip/pip.conf.backup.2', '.config/pip/pip.conf.backup',
+    'local/application_default_credentials.json.backup', 'docs/service-account.json.backup.1',
+    'keys/id_rsa.backup', 'keys/id_ed25519_sk.backup.3', 'keys/id_dsa.backup', 'keys/id_ed25519.backup',
+    'keys/id_ecdsa.backup', 'keys/id_ecdsa_sk.backup', 'keys/key.p12.backup', 'keys/key.pfx.backup',
+    'keys/key.pem.backup', 'keys/key.key.backup.1', 'local/.envrc.backup', 'local/.envrc.local.bak',
+    'msg.txt', 'message.txt', 'src/soulrun/soulrun_aiap.new/part.py', 'src/soulrun/soulrun_aiap.old/part.py',
+    'local/.soulrun_cache/.env.example', 'nested/.execution_cache/1/_index.json', 'nested/.soulrun/gates.json',
+    'archive/.env.example/secret.dat', 'local/.env.production/.env.example',
+    'tests/nested/.env.example/values.txt', '.pip/pip.conf', 'nested/.config/pip/pip.conf', 'local/pip.ini',
+    'nested/.config/git/credentials.bak', '.config/git/credentials~', '.git-credentials.old',
+    '.pypirc.old', '.npmrc.backup.1', '_netrc.bak', '_netrc~', '.netrc.backup', '.claude.json.bak',
+    'keys/id_ecdsa~', 'keys/id_ed25519_sk.bak', 'keys/client.key.old', 'keys/cert.pem.bak', 'client.pfx~',
+    'logs/session.log.gz', 'logs/session.log-20261216', 'logs/session.log.old',
+    'local/.python_history', 'local/.bash_history', 'local/.zsh_history', 'local/ConsoleHost_history.txt',
+    'soulrun-preflight-synthetic/engine_node.aisop.json', 'soulrun-smoke-synthetic/aiap/program.json',
+    'local/.env~', '.pypirc.bak', '.npmrc~', '.netrc.old', 'local/.git-credentials.bak',
+    'auth.json.old', 'credentials.json.backup.1', 'local/id_ed25519.bak', 'id_rsa~',
+    'nested/.config/opencode/settings.json', '.local/share/opencode/storage/state.json',
     '.npmrc', 'nested/.docker/config.json', 'nested/.config/gcloud/credentials.db',
     '.config/gh/hosts.yml', 'docs/application_default_credentials.json', 'docs/service-account.json',
     'tests/junit.xml', 'tests/junit-windows.xml', 'tests/pytest-report.xml', 'pytest-report-ubuntu.xml',
@@ -24,6 +43,13 @@ PRIVATE_INPUTS = (
     'data/notes.db-shm', 'data/notes.sqlite-journal', 'out/local.whl', 'out/soulrun-0.tar.gz',
 )
 PUBLIC_INPUTS = (
+    'docs/notes.backup', 'keys/id_rsa.pub.backup', 'docs/pip.conf.backup', 'examples/pip.ini.example.backup',
+    'docs/pip.conf.example', 'examples/pip.ini.example', 'tests/fixtures/client.key.example',
+    'examples/id_ecdsa.pub', 'docs/example.log.md', 'tests/fixtures/message.txt', 'examples/msg.txt',
+    'tests/fixtures/soulrun_aiap.old/README.md', 'src/soulrun/soulrun_aiap/AIAP.md',
+    'src/soulrun/soulrun_aiap.new.md', 'docs/soulrun_aiap.old.txt', 'docs/message.txt.example',
+    'auth.json.example', 'docs/credentials.json.example', 'examples/opencode/settings.json',
+    'fixtures/state.json', '.config/opencode.example/README.md', 'docs/id_rsa.pub',
     '.env.example', 'nested/.env.example', 'examples/.docker.example/config.json',
     'examples/docker/config.json', 'examples/.config/gcloud.example/readme.txt',
     'examples/.config/other/.env.example', 'tests/fixtures/public.xml', 'tests/fixtures/public.json',
@@ -60,6 +86,13 @@ def test_local_sensitive_or_generated_material_is_not_a_source_input(tmp_path, r
 ])
 def test_templates_source_workflows_and_neutral_data_remain_visible(tmp_path, relative):
     assert visible(tmp_path, relative)
+
+
+def test_template_exception_cannot_reinclude_files_from_private_build_inputs():
+    # Hatch walks explicitly selected wheel packages differently from the source tree.
+    targets = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['tool']['hatch']['build']['targets']
+    assert targets['sdist']['skip-excluded-dirs'] is True
+    assert '**/.env.example' in targets['wheel']['exclude']
 
 
 def _tracked_ignored(git, repo, env):

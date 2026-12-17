@@ -91,7 +91,7 @@ Changes to SoulRun follow Semantic Versioning (SemVer):
 version also exposes opt-in host interfaces and tightens cancellation of unfinished runs. In particular,
 even an explicit cancellation cannot end a run owned by another or unknown engine build. Preserve the
 original environment for that run. See [upgrade and compatibility](CHANGELOG.md#102---released-2026-12-12).
-These upgrade rules still apply in SDK 1.0.3. Both SDK releases report engine 1.0.3 but use
+These upgrade rules also apply in SDK 1.0.4. SDKs 1.0.2 and 1.0.3 both report engine 1.0.3 but use
 different engine builds. This is not a general exemption from the policy above.
 
 The promise covers SoulRun's own surface only. Engine-specific details can vary by build and are
@@ -119,7 +119,7 @@ version lines (the footers, the contribution guides' stage lines, the opening li
 `tools/upgrade_engine.py --engine-version` names the version of the engine being brought in (a canonical engine
 must already carry it) and writes the engine version in the designated lines of the dependency and
 contribution guides in both languages and the opening line of GUIDE. Other version references (such as the README's test baseline,
-the release notes and the CHANGELOG) is changed by hand. Changes are recorded in
+the release notes and the CHANGELOG) are changed by hand. Changes are recorded in
 [CHANGELOG.md](CHANGELOG.md).
 
 The Axiom 0 immutability constraint supersedes all versioning rules.
@@ -164,10 +164,16 @@ does not revoke a credential, establish that remote copies disappeared or author
 Publication, deployment and service actions require the responsible operator's explicit scope; approving a
 code change or discussing a contribution is not operational authorization.
 
-Even when a version stays fixed, changed source, README metadata or package
-bytes require their own evidence. Preserve prior artifacts and identify new ones by SHA-256; unchanged runtime
-files do not qualify new documentation or imply that an old artifact contains it. See
-[current verification scope](README.md#soulrun-103-local-qualification). No documentation edit authorizes publication or deployment.
+For documentation changes, distinguish three inputs:
+
+- `README.md` supplies the package description. Its links are rewritten during the build.
+- `src/soulrun/guide.txt` ships in the wheel and the source archive. It is not generated from `GUIDE.md`.
+- Repository guides and examples also ship in the source archive. The bundled engine documentation is
+  part of the canonical engine, not an editable copy of these guides.
+
+An unchanged SDK version or engine digest cannot establish that these files match a reviewed artifact.
+Preserve prior artifacts, identify new ones by SHA-256 and record [which inputs were verified](docs/README.md#documentation-gate).
+No documentation edit authorizes publication or deployment.
 
 ## Communication
 
@@ -180,4 +186,4 @@ files do not qualify new documentation or imply that an old artifact contains it
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.4. www.soulrun.dev

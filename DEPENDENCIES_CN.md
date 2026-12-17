@@ -1,13 +1,20 @@
 # SoulRun 依赖政策与已验证基线
 
-依赖声明及部分上游元数据最近审查：2026-11-11。
+### 1.0.4 本地复核（2026-12-16）
+
+本次使用 Windows Python 3.12.11、pip 26.3.1、build 1.6.1、hatchling 1.33.0 和 twine 7.0.0。
+SDK 运行时仍无第三方依赖。已对照实际解析版本核验 10 条构建和可选依赖声明。
+[OSV 当次查询](https://google.github.io/osv.dev/post-v1-querybatch/)覆盖工具环境和声明下限，去重后为 57 个包名和版本组合，未返回公告编号。
+这不是锁文件，不覆盖约束允许的全部版本，也不保证以后的安装结果。
+
+此前上游元数据审查：2026-11-11。
 
 `pyproject.toml` 是依赖约束的权威来源。本文清单记录：运行时的承诺（没有依赖）、开发与发布工具、引擎、引擎的文字要求机器上
 有什么、CI 的固定版本，以及复现检查所需的命令。
 
 英文版见 [DEPENDENCIES.md](DEPENDENCIES.md)。
 
-SDK 1.0.3 保留 1.0.2 的依赖约束，`pytest-xdist` 仍只用于开发。当前构建的适用范围见[本地验收范围](README_CN.md#soulrun-103-本地验收范围)。
+SDK 1.0.4 保留 1.0.2 的依赖约束，`pytest-xdist` 仍只用于开发。当前构建的适用范围见[本地验收范围](README_CN.md#soulrun-104-本地验收范围)。
 下方带日期的结果对应当时的输入。
 
 ## 1. 版本政策
@@ -27,18 +34,24 @@ SDK 1.0.3 保留 1.0.2 的依赖约束，`pytest-xdist` 仍只用于开发。当
 
 ## 2. 运行矩阵
 
-| 范围 | 支持区间 | 本机实际核验过的版本 |
+| 范围 | 支持区间 | 证据和限制 |
 |---|---|---|
 | SoulRun 的 Python | `requires-python = ">=3.11"` 声明最低版本，不是上界 | SDK 1.0.3，2026-12-12：Windows 和 Ubuntu（WSL）跑 3.11–3.15 源码全量和 3.12 wheel 安装态。Python 3.16.0a2 只做定向补测，不纳入 CI，也不证明完整工具链可用。 |
 | CI 矩阵 | 源码：Ubuntu 和 Windows × 3.11–3.15。打包：两端 × 3.12。 | [共 12 项任务](.github/workflows/ci.yml)。Windows 虚拟环境 Map 回归是打包任务中的步骤。准确发布提交的结果须另行核对。 |
 | 模型的命令行找到的 `python`（入口路径形式下的每个引擎工具；不管哪种形式，子代理的引擎工具和程序自己写成 `python ...` 的工具） | 兼容的 Python；满足 SoulRun 声明的最低版本及业务程序额外要求 | 由 `soulrun --doctor` 报出；找不到时，不管哪种形式都报 `FAIL`；找到解释器不等于业务程序已合格 |
 
-以下保留为 **2026-11-11 历史记录**，不是 SDK 1.0.3 的实测结果。对摘要 `9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`，
-Ubuntu SDK3.11.18/3.12.3/3.13.18/3.14.10/3.15.2分别独立实跑，每组911通过/4跳过/总915；
-Windows3.12.9为912通过/3跳过/总915。Windows3.11–3.15 SDK和冷安装按准确不变正文继承。
-这些Python3.15本地结果不是远端CI证据或支持政策变更，macOS仍未测。
-准确Engine计数、QA守卫组合与后续发行工具修订见[验证范围](docs/verification-1.0.0.md)，不表示后来的每次源码改动都新测通过。
-引擎Markdown与独立调用说明也是随包输入。同版本文档修订不能自动继承旧安装包、模型运行或其他平台的资格。
+SDK 1.0.4 的[验收表](README_CN.md#soulrun-104-本地验收范围)区分 Windows 3.12.11 本地验收和预览 CI。
+两者都不证明后续改动或正式发布提交已通过。
+
+以下为 **2026-11-11 历史记录**，不是 SDK 1.0.3 或 1.0.4 的实测结果。对摘要
+`9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`：
+
+- Ubuntu 分别用 Python 3.11.18、3.12.3、3.13.18、3.14.10、3.15.2 跑 SDK，每组 915 项，911 通过、4 跳过。
+- Windows 3.12.9 共 915 项，912 通过、3 跳过。Windows 3.11–3.15 的 SDK 和冷安装结果按内容一致的部分继承。
+- 这些 Python 3.15 本地结果不是远端 CI 证据，也不改变支持政策。macOS 当时未测。
+
+引擎计数、验收守卫组合与后续发行工具修订见[验证范围](docs/verification-1.0.0.md)，不代表后来的每次源码改动都通过了新测试。
+引擎 Markdown 与独立调用说明也是随包输入。同版本文档修订不能自动继承旧安装包、模型运行或其他平台的验收结果。
 
 ## 3. SoulRun 的 Python 依赖
 
@@ -63,7 +76,7 @@ Windows3.12.9为912通过/3跳过/总915。Windows3.11–3.15 SDK和冷安装按
 - **tzdata** 在 Python 找不到 IANA 时区数据库时提供数据，尤其适用于 Windows。它不是运行 SoulRun 的必需依赖。
   指定时区读不到时，引擎退回本机时区；`soulrun --doctor` 会提醒缺少数据。
 - **twine 7.0.0** 严格检查了上一冻结 wheel 和源码包，不是后来文档修订的新制品。
-- 构建后端是 `hatchling>=1.31.0,<2`；已记录构建环境用的是 1.32.4。
+- 构建后端是 `hatchling>=1.31.0,<2`；历史构建环境用的是 1.32.4。
 - 上表来自不同环境，不是一份实测锁。2026-10-14 的干净 Python 3.11.17 环境曾解析到 coverage 7.16.2、pytest 9.1.1、
   pytest-timeout 2.4.0、Ruff 0.16.10、tzdata 2026.5、build 1.6.1、Twine 7.0.0；mypy 1.19.1 在另一 Python 3.12 环境。
   历史观察保留，不表示本轮重验。
@@ -79,7 +92,7 @@ python -m pip check
 
 | 项 | 值 |
 |---|---|
-| 引擎 | SoulRun 引擎 `1.0.3`（`soulrun.ENGINE_VERSION`） |
+| 引擎 | SoulRun 引擎 `1.0.4`（`soulrun.ENGINE_VERSION`） |
 | 位置 | `src/soulrun/soulrun_aiap/`：只有运行要用的文件，全部随包安装 |
 | 记录 | `src/soulrun/engine_manifest.json`：版本、来源形式（`canonical` 或 `legacy-clean`）、每个文件的 SHA-256 和整份列表的总摘要 |
 | 指纹 | `soulrun --engine-info`：清单记下的 `installed_digest`，和从文件本身算出来的 `installed_digest_now` |
@@ -130,10 +143,15 @@ python src/soulrun/soulrun_aiap/tools/aiap_conformance_check.py src/soulrun/soul
 python tools/build_engine_node.py --check
 python -m ruff check src tests tools examples
 python tools/check_docs.py
-python -m pytest -rs
+python -m pytest -rs  # Ubuntu；Windows 加 -n 3 --dist=load --maxschedchunk=4
+```
 
-# 安装包 —— CI 的 package 任务（Ubuntu 和 Windows，Python 3.12），在还没有 dist/ 的检出目录里
-python -m pip install -e ".[release]"     # CI 经 tools/extra_requirements.py 装同一组额外依赖
+打包任务（Python 3.12，两端均用 Bash）：另用一个没有旧 `dist/` 的干净检出目录。
+只装构建工具，不安装源码工程。`RUNNER_TEMP` 由 GitHub Actions 提供。
+
+```bash
+python tools/extra_requirements.py release > "$RUNNER_TEMP/release-requirements.txt"
+python -m pip install -r "$RUNNER_TEMP/release-requirements.txt"
 python -m build
 python tools/check_dist.py                # 检查 dist/ 里每个 soulrun-* 文件
 python -m twine check --strict dist/*

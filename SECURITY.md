@@ -54,7 +54,7 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   when creating the run root. Check actual permissions; `soulrun --doctor` can warn about
   access by other users.
 - Windows retains the same `0o700` creation policy. Python 3.11.10 / 3.12.4 and later minor series can apply a
-  protected DACL that a restricted token cannot use. This limitation remains in 1.0.3 (S1).
+  protected DACL that a restricted token cannot use. This limitation remains in 1.0.4 (S1).
   There is no automatic inheritance or ACL widening. A pre-created directory must already be permitted
   by the host and suitable for sensitive data; neither pre-creation nor `.gitignore` proves privacy. A parent
   write probe in `--doctor` does not test a nonexistent child's later access or any other user's permissions.
@@ -62,6 +62,14 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   mutually untrusted users must give each trust domain its own `soulrun_cache_dir`
   (or agent folder) and enforce access themselves. With `SOULRUN_MANAGED_CACHE_PARENT`, allocate
   a private parent per trust domain. The digest separates engine builds, not people.
+- Treat public blocks as visible to the intended user, not to everyone. Before expanding references,
+  authorize the requester for the target runs. `host.expand_refs` uses the parent of `cache_dir` to
+  find runs; it does not restrict references to that one run or check a session ID. For reports,
+  also pass the authorized `session_id` to `host.execution_report`. A matching digest verifies
+  content, not the reader's rights. See [host integration](docs/guide/02-soulbot-integration.md#rules-a-host-must-keep).
+- CLI `--json` is a transport format, not a redaction mode. A question can contain paths or session
+  identifiers in its structured fields. Even if terminal output was shortened or an answer was
+  rejected, a saved `full_text_file` can contain the original input. Do not attach it to a public issue.
 - On the command line SoulRun reads the user's words from a file or standard input,
   not from a message argument in the process list. A user's shell command that creates
   that file or supplies input can still retain the words in history; avoid embedding secrets there.
@@ -133,6 +141,13 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   packaging only; dependency scans of a development environment do not prove that a
   program, a model-generated action, or the host is safe.
 
+## Before sharing a workspace or package
+
+Share a clean copy, not a working agent directory. Include only reviewed program files and required
+resources. Keep the run cache, message files, reports and provider profiles private: they can contain
+the original request, replies and local paths. Check the actual files in the copy and each built archive.
+For a reproducible example, replace real inputs with synthetic ones and run it in a fresh directory.
+
 ## Repository and Tooling Hygiene
 
 - Ignore local environment variants, provider profiles, private keys, raw logs and build outputs. Keep the
@@ -142,10 +157,25 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   and `.npmrc` are ignored and refused in distribution archives. Public examples with distinct names remain
   reviewable. Only the explicit project/neutral email allow-list applies; diagnostics do not print the matched
   credentials, personal paths or unapproved email addresses.
+- Keep quick-start messages outside the checkout. Only the root names `msg.txt` and `message.txt` are
+  ignored as a precaution; the same names in examples and fixtures remain visible. Never put real inputs
+  in those files. The `.env.example` exception is for a sanitized file, not a directory or a content exemption.
+  The source build skips ignored directories. Templates belong in reviewed sources, not in the wheel.
+- Keep credential backups outside the checkout. The rules cover common backups of login files, pip settings
+  and private keys, not arbitrary backup names. Use placeholders in database URLs.
+- Run the documentation checker only on public paths inside the checkout. Privacy checks scan the original
+  text as well as compatibility-normalized Unicode and one layer of percent encoding. They do not decode
+  every possible format. Review the actual inputs, not just the scan result.
+- Keep release archives free of local metadata. Review unexpected ZIP comments or extra fields, gzip
+  filenames or comments, tar owner IDs and extended headers before rebuilding from a clean source tree.
+  Do not strip fields from a verified package and reuse its old digest.
 - Keep raw JUnit XML, session exports and databases in a private directory outside the checkout. The ignore rules
   cover common report names, rotated logs, SQLite sidecars, `.private-evidence/` and SoulRun's temporary
   `soulrun-answer-*.txt` files and `soulrun-message-*/` folders. Arbitrary names are not covered. Source and
   distribution checks reject JUnit reports and SQLite databases by content; public fixtures must be synthetic.
+- Keep pip configuration, shell histories and temporary engine copies private. If an engine update stops
+  partway through, check for `src/soulrun/soulrun_aiap.new/` and `src/soulrun/soulrun_aiap.old/` before
+  retrying. These directories are ignored; preserve them separately if needed. Verify the active engine.
 - Before staging, check both `git status --short` and `git ls-files -ci --exclude-per-directory=.gitignore`.
   The second command should print nothing. Review any hits privately. CI checks out with read-only repository
   permissions and does not persist checkout credentials. For local checks, `SOULRUN_PRIVACY_WORDS` accepts
@@ -153,6 +183,10 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 - Do not put credentials in command arguments, issue reports, screenshots or test fixtures. Use synthetic
   values in public regressions and keep raw evidence private. A file being consumed, moved or deleted is not
   evidence of secure erasure. Provider/host logs and program tools have their own retention and network policies.
+- The SDK attempts to remove its temporary answer file even if writing or preparing the command fails.
+  Use a private temporary directory: abrupt termination or a failed unlink can still leave a copy.
+  Do not forward raw command errors to public logs. Even a failed JSON parse can include a tool's last
+  stderr line in the SDK exception. Share the error code and a sanitized summary instead.
 - `human_turn` and host capability values are assertions a trusted caller must supply truthfully, not
   independently authenticated identities. A report or writable proof file cannot by itself establish the
   original child's identity. Default diagnostic reports must not be treated as execution authorization.
@@ -206,10 +240,16 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
   目录中已有 `.soulrun` 时不再用首次检查阻挡混入的其他数据。存放引擎程序的目录仍被拒绝。
   在 Linux、macOS 上创建运行根时请求 `0700`。请核实实际权限；`soulrun --doctor` 可提醒其他用户的访问风险。
 - Windows 保持 `0o700` 创建策略。Python 3.11.10 / 3.12.4 及以后次版本可能应用受限令牌无法使用的受保护 DACL。
-  1.0.3 仍有此限制（S1），不自动继承或放宽 ACL。预建目录必须本来就被宿主允许且适合敏感数据；预建和 `.gitignore` 均不证明私有。
-  `--doctor`父目录写入探针不验证尚不存在的子目录后续访问能力，也不验证其他用户的权限。
+  1.0.4 仍有此限制（S1），不自动继承或放宽 ACL。预建目录必须本来就被宿主允许且适合敏感数据；预建和 `.gitignore` 均不证明私有。
+  `--doctor` 的父目录写入探针不验证尚不存在的子目录后续访问能力，也不验证其他用户的权限。
 - `session_id` 只用来区分对话，不是身份认证。服务互不信任用户的宿主，必须给每个信任域单独的 `soulrun_cache_dir`（或代理目录），
   并自行做访问控制。使用 `SOULRUN_MANAGED_CACHE_PARENT` 时，为每个信任域单独准备受限父目录。摘要区分构建，不区分用户。
+- 公开块是给指定用户展示的内容，并非任何人都能读取。展开引用前，宿主必须核实请求者对引用所指运行的访问权限。
+  `host.expand_refs` 用 `cache_dir` 的父目录查找运行，不会把引用限制在该场，也不校验会话编号。
+  读取报告时还应给 `host.execution_report` 传入已核验的 `session_id`。摘要用于核对内容，不鉴定读者权限。
+  见[宿主接入规则](docs/guide/02-soulbot-integration.md#rules-a-host-must-keep)。
+- 命令行的 `--json` 是传输格式，不是脱敏模式。提问的结构化字段可能带路径或会话标识。即使终端输出已截短或答复被拒绝，
+  `full_text_file` 指向的文件仍可能含原始输入，不要将它附到公开 issue。
 - 在命令行上，SoulRun 从文件或标准输入读用户的话，不把消息放进进程参数；但用户为创建文件或提供输入写的 shell 命令仍可能留下历史，
   不要把秘密嵌进去。经
   `soulrun(cmd="gate-answer", answer=...)` 交的回答也一样：工具参数里仅有临时文件路径，不含答复正文。
@@ -247,20 +287,40 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 - SoulRun 没有运行时依赖。`dev` 和 `release` 两组额外依赖只用于测试和打包；对开发环境做依赖扫描，不能证明某个程序、某个模型
   生成的操作或宿主是安全的。
 
+## 共享工作区或软件包前
+
+单独准备一份干净副本，只放入审查过的程序文件和必要资源，不直接共享正在使用的代理目录。
+运行缓存、消息文件、报告和服务商配置可能包含请求原文、答复和本机路径，应私有保留。
+逐项检查副本和每份构建归档的实际内容。需要提供可复现示例时，改用合成输入并在新目录中试跑。
+
 ## 仓库与工具卫生
 
+- 凭据备份也请放在仓外。规则覆盖登录文件、pip 配置和私钥的常见备份名称，不能穷举任意命名。数据库连接地址请用占位符。
+- 文档检查只指定仓内公开路径。隐私检查保留原文扫描，另查 Unicode 兼容规范化和一层百分号编码，
+  不能识别所有编码方式。仍须审查实际输入，不能只看扫描结果。
+- 发行包不应携带本机元数据。发现异常 ZIP 注释或扩展字段、gzip 文件名或注释、tar 属主编号和扩展头时，
+  先核实来源，再从干净源码重新构建。不要修改已验制品后沿用原摘要。
 - 忽略本机环境变体、服务商配置、私钥、原始日志和构建输出；保留脱敏 `.env.example` 和合法公开 JSON 示例可审。
   ignore 不移除已跟踪文件、不清历史、不加密、不提供访问控制；仍须审查实际公开输入和构建包。
+- 快速开始的消息文件应放在仓外。为防误提交，只额外忽略仓库根目录的 `msg.txt` 和 `message.txt`。
+  示例和夹具目录中的同名文件仍可见，不能放真实输入。`.env.example` 例外仅适用于脱敏模板文件，
+  不放行同名目录，也不免除正文检查。构建源码包时跳过已忽略的目录；模板可保留在已审源码中，不装入 wheel。
 - 忽略并拒绝把本机 `.ssh`、`.aws`、`.docker`、`.config` 下的 gcloud/gh 目录和 `.npmrc` 等认证材料打入发行归档。
   使用不同名称的公开示例仍可审。只保留明确的项目和中性邮箱允许名单；诊断不回显匹配的凭据、个人路径或未授权邮箱。
 - 原始 JUnit XML、会话导出和数据库应写到仓外私有目录。忽略规则覆盖常见报告名、轮转日志、SQLite 伴随文件、
   `.private-evidence/` 和 SoulRun 临时生成的 `soulrun-answer-*.txt`、`soulrun-message-*/`，不能识别任意命名的文件。
   源码和发行包检查均按内容拒绝 JUnit 报告和 SQLite 数据库。公开测试只用合成夹具。
+- pip 配置、终端历史和引擎临时副本应私下保管。引擎更新中断时，在重试前检查
+  `src/soulrun/soulrun_aiap.new/` 与 `src/soulrun/soulrun_aiap.old/`。这两处均被忽略，
+  有保留需要时先在仓外单独备份，再核对实际使用的引擎。
 - 暂存前核对 `git status --short` 和 `git ls-files -ci --exclude-per-directory=.gitignore`。后者应无输出；
   如有命中，在本机私下核对。CI 仅读取仓库，不保留检出凭据。本地检查可通过 `SOULRUN_PRIVACY_WORDS` 提供
   构建机名等私有标记，多个值用逗号分隔，不把实际值写入提交文件。
 - 不把凭据放进命令参数、Issue、截图或测试夹具。公开回归用合成值，原证据私有保留。文件被消费、移动或删除不证明安全擦除。
   服务商、宿主日志和业务工具有各自的留存与联网政策。
+- SDK 即使在写入回答或准备命令时报错，也会尝试清理自己的临时回答文件。进程突然终止或删除失败仍可能留下副本，
+  请使用私有临时目录。不要把原始错误转发到公开日志。命令输出无法解析为 JSON 时，SDK 异常也可能包含工具标准错误的
+  最后一行。对外只提供错误码和脱敏摘要。
 - `human_turn` 与宿主能力由受信调用者如实声明，不是独立认证的身份。报告或可写证明文件本身不能证明原 child 身份，
   默认诊断报告不能当成执行授权。
 - 扫描未命中只说明本次检查过的输入，不证明所有历史、忽略目录、远端副本或未来文件安全。记录排除范围和制品 SHA；
@@ -268,4 +328,4 @@ review [CHANGELOG.md](CHANGELOG.md) before reporting or deploying a fix.
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.4. www.soulrun.dev

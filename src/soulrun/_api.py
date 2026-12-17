@@ -470,7 +470,7 @@ def switch_given(value, env: str, name: str) -> bool | None:
     value, else None (not given). A value that is set but is not a switch value is an error - never quietly read."""
     if value is not None:
         if not isinstance(value, bool):
-            raise UsageError("SWITCH_INVALID", f"{name} must be True, False or None, not {value!r}", field=name,
+            raise UsageError("SWITCH_INVALID", f"{name} must be True, False or None", field=name,
                              expected="True, False or None")
         return value
     raw = os.environ.get(env)
@@ -480,7 +480,7 @@ def switch_given(value, env: str, name: str) -> bool | None:
         return False
     if raw.strip().lower() in _TRUE:
         return True
-    raise UsageError("SWITCH_INVALID", f"{env}={raw!r}", field=env, expected="1, true, yes or on; 0, false, no or off")
+    raise UsageError("SWITCH_INVALID", f"invalid switch in {env}", field=env, expected="1, true, yes or on; 0, false, no or off")
 
 
 def read_switch(value, env: str, name: str, default: bool = False) -> bool:

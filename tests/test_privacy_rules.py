@@ -61,6 +61,30 @@ def test_a_utf16_file_is_read_as_text():
     assert RULES.home_paths(RULES.text_of(data))
 
 
+@pytest.mark.parametrize('kind', ['path', 'email', 'token', 'url', 'local'])
+def test_encoded_traces_cannot_hide_in_content_or_diagnostics(monkeypatch, kind):
+    monkeypatch.setenv('SOULRUN_PRIVACY_WORDS', 'synthetic-host')
+    sample = {
+        'path': 'C%3A%5C' + 'Users%5C' + 'synthetic',
+        'email': 'somebody' + '\uff20' + 'example.org',
+        'token': 'sk%2D' + 'x' * 32,
+        'url': 'https%3A%2F%2F' + 'local:synthetic%40localhost',
+        'local': 'synthetic%2D' + 'host',
+    }[kind]
+    problems = []
+    check_dist._privacy(sample, sample.encode('utf-16'), problems)
+    assert len(problems) == 1 and '<redacted>' in problems[0]
+    assert sample not in problems[0] and 'synthetic' not in problems[0]
+
+
+def test_decoding_never_replaces_the_raw_check():
+    # Decoding the slash would hide the raw e-mail address.
+    mixed = 'synthetic%2F' + '@' + 'example.org'
+    assert RULES.safe_label(mixed) == '<redacted>'
+    assert RULES.safe_label('left\u202eright') == '<redacted>'
+    assert RULES.safe_label('user%40example.com') == 'user%40example.com'
+
+
 def test_url_userinfo_is_distinct_from_public_paths_and_queries():
     for authority in ("synthetic", "synthetic:secret", ":synthetic"):
         value = "https://" + authority + "@localhost/resource"

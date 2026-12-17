@@ -9,6 +9,10 @@ This is a reference integration for opted-in agents, based on recorded host wiri
 every SoulBot release or live installation has these exact internals. The code below is a skeleton with
 host-provided names and omitted plumbing, not a standalone runnable agent. Verify that framework version's
 own interfaces before adapting it. Check the loaded `soulrun.__file__` inside the host process.
+For an unreleased build, verify the wheel against a separately recorded SHA-256 before installing in a
+fresh environment. Two candidates may have the same version, and the engine digest does not cover
+SDK-only changes.
+
 In the same environment run `python -m soulrun --version`, `python -m soulrun --verify-engine` and
 `python -m soulrun --engine-info`. Compare `installed_digest_now` with the expected digest.
 SDKs 1.0.2 and 1.0.3 both report engine 1.0.3; their digests differ. A successful terminal check
@@ -60,8 +64,9 @@ root_agent = LlmAgent(name=_AGENT_DIR.name, engine_backend='soulrun', instructio
 - `run.blocks` are the engine blocks the template used to build itself; `run.system_prompt` is the opening
   instruction that goes with the turn's program form (SoulRun's own for the slim form, the default). A question
   SoulRun asks before any run is handed to the engine (`run.doubt`: a named program not found, a run left by another
-  engine build, ...) carries no system prompt: the text-only instruction stays, and the model shows the question as
-  written and waits.
+  engine build, ...) carries no system prompt. The recorded template keeps a text-only instruction for that
+  case. An SDK host can and should show `run.text` locally without calling a model or `host.after_turn`.
+  Follow the user's chosen `run.doubt` action; do not feed it to a pending business gate.
 - A heartbeat turn never reaches SoulRun: `soulrun(..., channel="heartbeat")` is refused (`HEARTBEAT_NOT_ENGINE`).
 - In the slim form the model runs the engine's tools and reads the business program through SoulRun's own command
   line (the interpreter running SoulRun, by full path); the agent's model CLI must be allowed to run it.
@@ -119,16 +124,19 @@ use the same resolved root for serving, expanding references, recording delivery
   conversation or leave the run untouched. A machine turn (`human_turn=False`) is refused with the same error code.
   To continue or end the run, use its original complete environment. Before an upgrade, finish active runs there
   or retain that environment for them.
-- **A gate is answered by a human.** While a run waits at a gate for the human's answer (`WAITING_USER`), SoulRun
-  refuses a machine turn (`human_turn=False`) with `HUMAN_REPLY_REQUIRED`, and so it does, with
-  `SOULBOT_RESUME_INTERRUPTED_RUNS` off, at a run whose engine stop was cut off before its index write and at a run
-  marked running that cannot be read then (the run lock a killed process left). And only once it has been shown: the
-  engine writes an engine stop's menu only when the main conversation's step is served it, not when a sub-agent's
-  step meets it or the engine opens it while taking an answer, and the menu of a business gate a sub-agent paused at
-  when the main conversation's step is served it - the main conversation calls that next-node before it presents the
-  gate, as in any host. SoulBot's report of that return (`observe_agent_return`, when the Agent call ends) records
-  lifecycle facts only: it neither writes the menu nor marks it shown. The engine takes no message as the answer before
-  that menu or a recorded delivery - the main conversation's next step shows the gate, and the human answers then.
+- **Recognize machine turns.** A scheduled invocation, probe or recovery prompt is not a human reply.
+  `human_turn=False` is refused with `HUMAN_REPLY_REQUIRED` while waiting at a gate (`WAITING_USER`).
+  With `SOULBOT_RESUME_INTERRUPTED_RUNS` off, the same protection applies to an interrupted engine stop
+  before its index update and to a still-running run that cannot be read during that check.
+- **Present the right question.** When a sub-agent reaches a business gate, the main conversation must call
+  `next-node` before presenting it. A return report does not produce a menu or attest delivery. For a text
+  input, bind the exact question to the pending step and record delivery only after the person sees it.
+  A rejected reply stays rejected even if the CLI exits successfully. Re-display the current question and
+  wait for the person; never reuse their previous answer for another question.
+- **Restrict reads before expanding references.** `cache_dir` locates a collection of runs, not an access
+  grant for the run named by a link. Check the user's scope. For reports, supply the authorized `session_id`,
+  require `status=OK` on every page and follow `next_offset` until it is null. See
+  [reading long output](../../README.md#command-line) and the [deployment baseline](../../SECURITY.md#deployment-baseline).
 - **Install SoulRun where SoulBot runs.** Consult that SoulBot version's own dependency declaration; this document
   does not impose a different constraint on the framework. Verify the actual imported package and engine digest,
   not just an installation in another interpreter. An opted-in agent imports `soulrun` when it is loaded, and binding it fails
@@ -146,8 +154,9 @@ use the same resolved root for serving, expanding references, recording delivery
   command line are tested with both. The commands the model is given name the run folder unquoted, though (see the
   README's [Known Limits](../../README.md#known-limits)): the model must quote such a path, or keep agent folders
   without spaces.
-- **One process, many conversations.** Preparing a run takes a lock in the process and a file lock in
-  `<soulrun_cache_dir>/.soulrun/prepare.lock`, so even several processes never share a run number.
+- **Queue turns per conversation.** The preparation lock and `.soulrun/prepare.lock` coordinate run-number
+  allocation within a cache root. They do not serialize the full exchange with a model. The host must queue
+  messages for the same conversation until display and recording are complete.
 - **When a reply cannot be printed.** In the slim form SoulRun's command line prints each engine reply. If the reader
   has gone (a closed pipe), it exits with code 74 and one line on standard error, and notes the reply in
   `<soulrun_cache_dir>/.soulrun/undelivered/<run>.jsonl`; the engine itself has kept the reply in the run's
@@ -170,4 +179,4 @@ engine blocks itself, about 200 lines. Now the program is SoulRun's, the runs ar
 engine's runs in `.execution_cache/`, SoulRun's own small records beside them in `.soulrun/`), and `agent.py` calls
 `soulrun(...)`. The default program form is slim; `slim_program=False` selects the entry-path form. Neither form
 migrates old runs or makes different builds interchangeable. See the README's
-[local qualification](../../README.md#soulrun-103-local-qualification) for the tested scope.
+[local qualification](../../README.md#soulrun-104-local-qualification) for the tested scope.

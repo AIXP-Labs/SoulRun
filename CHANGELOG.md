@@ -8,6 +8,87 @@ The engine has a separate version (`soulrun.ENGINE_VERSION`). Two builds can sha
 without sharing a digest. Check the build before resuming work. Engine-specific data, module
 internals, error codes and run files are outside the SDK compatibility promise.
 
+SDK 的版本承诺见[治理说明](GOVERNANCE.md#versioning)。内核独立编号，同一版本也可能对应不同构建。
+恢复前请核对构建摘要。内核专用数据、内部模块、错误码和运行文件不属于 SDK 兼容性承诺。
+
+<a id="unreleased"></a>
+<a id="104---unreleased"></a>
+
+## [1.0.4] - Released (2026-12-16)
+
+[GitHub v1.0.4](https://github.com/AIXP-Labs/SoulRun/releases/tag/v1.0.4) · [PyPI 1.0.4](https://pypi.org/project/soulrun/1.0.4/)
+
+### Before upgrading / 升级前
+
+- **EN** SDK 1.0.4 includes engine 1.0.4. Install with `python -m pip install "soulrun==1.0.4"`.
+  Keep the original build and cache root for unfinished runs. On `ENGINE_BUILD_MISMATCH` the new build
+  can neither resume nor cancel the run. Return to the original environment instead of editing the records.
+- **中文** SDK 1.0.4 内置内核 1.0.4。安装命令：`python -m pip install "soulrun==1.0.4"`。
+  未完成的运行请保留原构建和原缓存根。遇到 `ENGINE_BUILD_MISMATCH` 时，新构建既不能接续，也不能取消该运行。
+  请回到原环境处理，不要改写记录。
+
+### Human decisions and recovery / 人工确认与恢复
+
+- **EN** Rejecting a confirmation no longer takes the approval branch. “Do not save” must not trigger a write.
+  Declining an optional action, such as export, need not end the run. Cancel and stop keep their menu actions.
+- **中文** 拒绝确认不再进入批准分支。选择“不保存”不能触发写入。拒绝导出等可选操作不一定结束整场运行；
+  取消和终止仍按菜单定义执行。
+
+- **EN** When a node asks several questions, recovery preserves each question’s source, order and original answer.
+  A clarification, an agent change or a saved startup message cannot authorize a later action.
+- **中文** 同一节点有多道题时，恢复后仍按顺序核对每道题的来源和原答。澄清、授权换人或重传启动消息都不能批准后续操作。
+
+- **EN** Free text is data, not permission. The [host](examples/README.md) must show the current question and
+  record delivery before submitting the answer for the pending step. Check whether the answer was accepted,
+  not just the CLI exit status. Use native `submit_input` for literal digits or an explicit empty string.
+- **中文** 自由文字只作为数据，不代表授权。[宿主](examples/README.md)须先展示当前题目并登记送达，再向待答步骤提交原文。
+  请核对答复是否被接收，不能只看命令行退出码。编号仍是菜单动作；数字原文或明确的空串请用原生 `submit_input` 提交。
+
+### Program inputs and reports / 程序输入与报告
+
+- **EN** A native AISP main-graph node can pair `context_filter` rules when its first step binds an inline
+  subgraph in the same entry file. The caller must supply a nonempty `include` list; the callee can only
+  narrow it. Unsupported forms and calls with no eligible input are rejected.
+- **中文** 原生 AISP 主图节点的第一步在同一入口文件内绑定内联子图时，可使用双侧 `context_filter`。
+  调用方须给出非空 `include` 列表，被调方只能缩小范围。不支持的形式和没有合格输入的调用仍会被拒绝。
+
+- **EN** Output mappings use the latest accepted successful result from the corresponding producer.
+  A failure cannot overwrite that result. Before a native confirmation, if the preceding steps are all assertions,
+  a verified failure can take the declared `on_error` route without asking. This records failure, not consent.
+  A true condition still requires confirmation. Syntax is checked before short-circuit evaluation;
+  missing required values, non-Boolean substitutes and results inconsistent with the evidence are rejected.
+- **中文** 输出映射取对应来源最近一次已接受的成功结果，失败结果不能覆盖它。原生确认前若只有断言，
+  核实断言失败后可不出题，直接走已声明的 `on_error` 分支。此时记录的是失败，不是同意；条件成立仍须确认。
+  短路求值前先校验完整语法；必需值缺失、用非布尔值冒充布尔值或结果与证据矛盾时仍会被拒绝。
+
+- **EN** In Markdown rows with outer pipes, a percentage or decimal in the next cell is no longer mistaken
+  for a claim count. Keep a verified claim’s ID and label in one cell. Malformed `source_verified` count pairs
+  now prompt the author to put the pair on its own line. Evidence checks and warning codes are unchanged.
+- **中文** 带首尾竖线的 Markdown 表格行不再把邻格的百分数或小数误作论据数量。已核验论据的编号和标签仍须同格。
+  `source_verified` 双计数格式不符时，会提示将计数单独成行。证据核验规则和告警码不变。
+
+- **EN** For host-managed files, match the approved path and content to the actual write and readback.
+  A final response alone proves neither a file change nor artifact registration. The bundled guide explains
+  rejected replies, paged reports and [resuming a run](README.md#continuing-a-run).
+- **中文** 文件由宿主操作时，须将获批的路径和内容与实际写入及读回逐项核对。终答本身不能证明文件已变更或产物已登记。
+  随包指南补充了答复被拒、报告分页和[接续运行](README_CN.md#接着一场运行)的处理方法。
+
+### Privacy and verification / 隐私与核验
+
+- **EN** The SDK now attempts to remove its temporary answer file even if writing the file or preparing
+  command arguments fails. Selected errors no longer echo private values. Forced exits can leave files behind;
+  keep temporary folders, CLI output and logs [private](SECURITY.md).
+- **中文** 即使写入文件或准备命令参数失败，SDK 也会尝试清理自己创建的临时回答文件。部分错误不再回显敏感值。
+  进程被强制终止时仍可能留下文件；临时目录、命令输出和日志须[私下保管](SECURITY.md)。
+
+- **EN** Release checks cover more credential backups, embedded credentials, encoded text, ambiguous Windows
+  archive paths, archive metadata and dependency markers that could introduce third-party runtime packages.
+- **中文** 发布检查扩大了对凭据备份、内含凭据的连接串、编码文本、歧义 Windows 归档路径、归档元数据及可能引入第三方运行时依赖的条件标记的检查范围。
+
+- **EN** The Windows restricted-token default-folder limitation remains. See [installation](INSTALL.md)
+  for directory requirements and [local qualification](README.md#soulrun-104-local-qualification) for tested builds and skips.
+- **中文** Windows 受限令牌下的默认运行目录限制仍在。目录要求见[安装指南](INSTALL.md)，已测构建和跳过项见[本地验收范围](README_CN.md#soulrun-104-本地验收范围)。
+
 <a id="103---unreleased"></a>
 
 ## [1.0.3] - Released (2026-12-12)
@@ -947,7 +1028,7 @@ another build.
   canonical engine is copied byte for byte instead, see Canonical Runtime Sync): runtime files only (a list of what is
   kept, not of what is dropped: hidden folders, caches, logs, `node_modules`, `.env`, tests and release notes never
   come in), SoulRun's name and the version given, development notes taken out of comments, docstrings and texts,
-  machine-specific example paths made neutral (drive letters with either slash, `/home/…`, `/Users/…`, network
+  machine-specific example paths made neutral (drive letters with either slash, Linux and macOS home directories, network
   shares), and the engine's own integrity records (contract manifest, governance hash) recomputed. Python files
   must keep their exact structure, a text that holds JSON must keep its shape, and a string written in pieces is
   cleaned as one sentence (on Python 3.11 and 3.12 alike); `--check` reports anything left and refuses a folder

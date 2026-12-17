@@ -1,3 +1,6 @@
+# Local files only. Ignore rules neither untrack files nor grant privacy.
+# Keep publishable examples visible, and check the actual archives separately.
+
 # Python
 __pycache__/
 *.py[cod]
@@ -11,7 +14,6 @@ release-dist/
 release-dist-*/
 
 # Virtual environments
-.venv/
 .venv*/
 venv/
 venv-*/
@@ -29,6 +31,9 @@ env/
 # Local agent profiles
 .claude/
 .claude.json
+.claude.json.bak
+.claude.json.old
+.claude.json~
 .claude.json.backup*
 .codex/
 .gemini/
@@ -42,38 +47,158 @@ env/
 .kube/
 .docker/
 .git-credentials
+.git-credentials.bak
+.git-credentials.old
+.git-credentials.backup*
+.git-credentials~
 **/.config/git/credentials
+**/.config/git/credentials.bak
+**/.config/git/credentials.old
+**/.config/git/credentials.backup*
+**/.config/git/credentials~
+**/.config/pip/pip.conf
+**/.config/pip/pip.conf.bak
+**/.config/pip/pip.conf.backup*
+**/.config/pip/pip.conf.old
+**/.config/pip/pip.conf~
+**/.pip/pip.conf
+**/.pip/pip.conf.bak
+**/.pip/pip.conf.backup*
+**/.pip/pip.conf.old
+**/.pip/pip.conf~
+pip.ini
+pip.ini.bak
+pip.ini.backup*
+pip.ini.old
+pip.ini~
 **/.config/gcloud/
 **/.config/gh/
+**/.config/opencode/
+**/.local/share/opencode/
 
-# Environment (contains secrets)
-**/.env
-**/.env.*
-!**/.env.example
+# Keep the template file reviewable, not a directory of the same name.
+.env
+.env.*
+!.env.example
+.env.example/
+.env~
 .envrc
+.envrc.bak
+.envrc.old
+.envrc.backup*
+.envrc~
 .envrc.local
+.envrc.local.bak
+.envrc.local.old
+.envrc.local.backup*
+.envrc.local~
+
+# Package indexes, logins and common editor backups
 .pypirc
+.pypirc.bak
+.pypirc.old
+.pypirc.backup*
+.pypirc~
 .npmrc
+.npmrc.bak
+.npmrc.old
+.npmrc.backup*
+.npmrc~
 .netrc
+.netrc.bak
+.netrc.old
+.netrc.backup*
+.netrc~
 _netrc
+_netrc.bak
+_netrc.old
+_netrc.backup*
+_netrc~
 auth.json
 auth.json.bak
+auth.json.old
+auth.json.backup*
+auth.json~
 credentials.json
 credentials.json.bak
+credentials.json.old
+credentials.json.backup*
+credentials.json~
 application_default_credentials.json
+application_default_credentials.json.bak
+application_default_credentials.json.backup*
+application_default_credentials.json.old
+application_default_credentials.json~
 service-account.json
+service-account.json.bak
+service-account.json.backup*
+service-account.json.old
+service-account.json~
+
+# Keep .pub and .example visible; do not ignore unrelated .bak or .old files.
 *.pem
+*.pem.bak
+*.pem.backup*
+*.pem.old
+*.pem~
 *.key
+*.key.bak
+*.key.backup*
+*.key.old
+*.key~
 *.p12
+*.p12.bak
+*.p12.backup*
+*.p12.old
+*.p12~
 *.pfx
+*.pfx.bak
+*.pfx.backup*
+*.pfx.old
+*.pfx~
 id_rsa
+id_rsa.bak
+id_rsa.backup*
+id_rsa.old
+id_rsa~
 id_dsa
+id_dsa.bak
+id_dsa.backup*
+id_dsa.old
+id_dsa~
 id_ed25519
+id_ed25519.bak
+id_ed25519.backup*
+id_ed25519.old
+id_ed25519~
 id_ed25519_sk
+id_ed25519_sk.bak
+id_ed25519_sk.backup*
+id_ed25519_sk.old
+id_ed25519_sk~
 id_ecdsa
+id_ecdsa.bak
+id_ecdsa.backup*
+id_ecdsa.old
+id_ecdsa~
 id_ecdsa_sk
+id_ecdsa_sk.bak
+id_ecdsa_sk.backup*
+id_ecdsa_sk.old
+id_ecdsa_sk~
+
+# Shell histories, logs and private evidence
+.python_history
+.bash_history
+.zsh_history
+ConsoleHost_history.txt
 *.log
 *.log.[0-9]*
+*.log-[0-9]*
+*.log.old
+*.log.gz
+*.log.xz
+*.log.bz2
 *.private.*
 .private-evidence/
 
@@ -101,9 +226,12 @@ pytest-report.*.xml
 htmlcov/
 
 # Run data: never part of the repository
-**/.soulrun_cache/
-**/.execution_cache/
-**/.soulrun/
+.soulrun_cache/
+.execution_cache/
+.soulrun/
+# Quick-start inputs at the checkout root only, not named test fixtures.
+/msg.txt
+/message.txt
 soulrun-answer-*.txt
 soulrun-message-*/
 
@@ -117,6 +245,12 @@ soulrun-message-*/
 *.sqlite3-wal
 *.sqlite3-shm
 *.sqlite3-journal
+
+# Temporary work areas and interrupted engine swaps (tools/sync_engine.py).
+soulrun-smoke-*/
+soulrun-preflight-*/
+/src/soulrun/soulrun_aiap.new/
+/src/soulrun/soulrun_aiap.old/
 
 # The engine a newer one replaced (tools/upgrade_engine.py keeps it here, on this machine only)
 .engine_backups/

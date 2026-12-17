@@ -10,9 +10,9 @@ Thank you for your interest in contributing to SoulRun!
 >
 > This policy may be revisited in the future.
 
-> **Stage Status (V1.0.3)**
+> **Stage Status (V1.0.4)**
 >
-> SoulRun's current version: V1.0.3, as recorded in the [changelog](CHANGELOG.md#103---released-2026-12-12); the bundled engine is version 1.0.3. The processes below describe the *target* development model. Initial decisions are made by AIXP Labs core maintainers; community discussion period scales as the contributor base grows.
+> SoulRun's current version: V1.0.4, as recorded in the [changelog](CHANGELOG.md#104---released-2026-12-16); the bundled engine is version 1.0.4. The processes below describe the *target* development model. Initial decisions are made by AIXP Labs core maintainers; community discussion period scales as the contributor base grows.
 
 ## How to Contribute
 
@@ -141,17 +141,24 @@ Coverage of SoulRun's own code (configured in `pyproject.toml`: `src/soulrun`, t
 `tools/`: the configuration includes `src/soulrun` only, and several tool tests run a tool from a temporary copy of
 the repository in another process.
 
+Start from the reviewed public file list, not a working tree with local experiments. An empty output
+directory does not isolate the inputs: an untracked test under `tests/` can still enter the source archive.
+Compare every source member's path and SHA-256 with the reviewed list after removing the single root
+prefix and the generated `PKG-INFO`. Check `PKG-INFO` against the wheel's `METADATA` separately.
+Build another wheel from that archive with the same toolchain and compare the installed files. Do not
+substitute a version match for a file comparison.
+
 For package changes, use Python 3.12 and a new output directory. This Bash example is for Ubuntu.
 Stop on any error. For Windows use the [PowerShell instructions](INSTALL.md#七构建与产物验证).
 
 ```bash
 python -m pip install -e ".[release]"
 python -m build --outdir release-dist
-python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
-python -m twine check --strict release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+python tools/check_dist.py release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
+python -m twine check --strict release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
 check=$(mktemp -d) || exit 1
 python -m venv "$check"
-"$check/bin/python" -m pip install "release-dist/soulrun-1.0.3-py3-none-any.whl[dev]"
+"$check/bin/python" -m pip install "release-dist/soulrun-1.0.4-py3-none-any.whl[dev]"
 "$check/bin/python" -m soulrun --version
 "$check/bin/python" -m soulrun --verify-engine
 SOULRUN_TEST_INSTALLED=1 "$check/bin/python" -m pytest -rs
@@ -177,7 +184,7 @@ for additional nonsecret identifiers without adding them to source, pass them at
 time:
 
 ```bash
-SOULRUN_PRIVACY_WORDS="<word>,<word>" python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+SOULRUN_PRIVACY_WORDS="<word>,<word>" python tools/check_dist.py release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
 ```
 
 Shell history and process environments can retain values; never use a real token in this example. Ignore
@@ -217,6 +224,16 @@ passing checks do not authorize publication or deployment.
 - Do not publish credentials, user data, local absolute paths, run data, or
   screenshots with private content.
 
+For a focused check from the source root, run `python tools/check_docs.py` followed by:
+
+```bash
+python -m pytest -q tests/test_docs.py tests/test_readme_alignment.py tests/test_readme_footer_inputs.py tests/test_examples.py tests/test_project_metadata.py
+```
+
+If you edit the installed guide, compare `python -m soulrun` with `python -c "import soulrun; print(soulrun().text)"`
+in a fresh wheel environment. Neither call requires a model. Check the published description against the
+link-rewritten README, not a local editable installation. These checks do not replace the release suite.
+
 See the [documentation map](docs/README.md) for authoritative sources and
 generated-record boundaries.
 
@@ -232,10 +249,10 @@ documentation too: it is formatted by the no-argument API/CLI, not generated fro
 executable contracts, permission semantics or frozen governance fields merely to improve prose.
 
 README, CONTRIBUTING, and DEPENDENCIES are maintained as English/Chinese pairs;
-SECURITY, the documentation map and the release notes (`docs/release-1.0.0.md`)
-contain both languages in one file; GUIDE and INSTALL are written in Chinese;
-GOVERNANCE, CODE_OF_CONDUCT, CHANGELOG, the examples' README
-(`examples/README.md`) and the guides under `docs/guide/` are written in English.
+SECURITY, the documentation map and the 1.0.0 release notes contain both languages in one file.
+Keep new CHANGELOG entries bilingual and preserve historical entries as recorded.
+GUIDE and INSTALL are in Chinese. GOVERNANCE, CODE_OF_CONDUCT, the examples' README
+(`examples/README.md`) and the guides under `docs/guide/` are in English.
 A change to shared facts must keep both language surfaces aligned. Issues may use
 either language.
 
@@ -251,4 +268,4 @@ Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.4. www.soulrun.dev

@@ -340,6 +340,10 @@ def menu_block(gate: dict, hint: str | None = None, user_language: str | None = 
         lines.append('· 本业务门明确声明条件回复：可回复编号/选项名/intent，或带条目ID和条件的具体要求。原文完整保留；解读仅校验来源和结构，不证明理解或履行正确。别名不授权；存疑停机询问。' if (user_language or '').startswith('zh') else
                      '· This declared business gate accepts exact choices or requirements with item IDs and conditions. The full original remains authoritative; interpretation checks source/structure, not semantic truth or actual compliance. Aliases do not authorize; doubt stops for the human.')
         lines.append('· items: ' + ', '.join(i['id'] + '=' + i['label'] for i in gate['conditional_reply']['items']))
+    elif (gate.get('source') == 'sys_io_call' and gate.get('kind') == 'input'
+          and not gate.get('native_input') and gate.get('question') == gate.get('prompt_text')):
+        lines.append('· 可直接输入无歧义的文字，原文只作为数据。编号、选项名、intent、取消和终止仍是菜单动作；数字和空串作为数据请使用原生输入提交。' if zh else
+                     '· Enter unambiguous text as data only. Numbers, labels, intents, cancel and stop remain menu actions. Submit numbers or empty data through native input.')
     else:
         lines.append("· 仅完整编号、选项名或 intent 可授权；附言、组合或未匹配的具体要求保留待裁，不能拆取编号、补答子问题。集合简写如 all 不能作为额外权限的别名。取消/cancel 拒绝；终止/stop 结束本次运行。" if (user_language or '').startswith('zh') else
                      "· Only an exact number, label or intent authorizes a choice. Conditions, combinations and unmatched requirements remain pending: never extract a number or answer other questions. Collection aliases such as all grant no extra permissions. cancel refuses; stop ends this run.")

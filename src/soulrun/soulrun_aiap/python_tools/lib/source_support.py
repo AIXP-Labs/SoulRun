@@ -725,6 +725,35 @@ def effective_view(row):
     return dict(row, **row['effective_counts'], claim_ids=sorted(verified))
 
 
+def _label_scopes(line):
+    """Keep Markdown cells independent, except for the existing label | integer count."""
+    row = line.strip()
+    if not (row.startswith('|') and row.endswith('|')) or row.endswith(r'\|'):
+        yield line
+        return
+    cells = re.split(r'(?<!\\)\|', row[1:-1])
+    if len(cells) < 2:
+        yield line
+        return
+    for i, cell in enumerate(cells):
+        if 'source_verified' not in cell:
+            continue
+        # A dual count must still stand alone, never inside a table.
+        plain = cell.replace('`', '').replace('*', '').strip()
+        if re.search(r'source_verified\s*[:：]?\s*(?:工具标注|模型标注|labelled)', plain, re.I):
+            yield '|' + cell + '|'
+            continue
+        if i + 1 < len(cells) and plain.endswith('source_verified'):
+            # Preserve integer-count checks, but never borrow a claim ID or the
+            # integer part of a separate measurement from a neighbouring cell.
+            count = re.match(r'[\s`*]*(零|\d+)(?![\d.%％])', cells[i + 1])
+            if count:
+                yield 'source_verified | ' + count[1]
+                if plain == 'source_verified':
+                    continue
+        yield cell
+
+
 def public_diagnostics(payload, proof, *, upstream=(), visit=None, nodes=()):
     """Observe explicit labels, not arbitrary natural-language truth. Never rewrite ACP."""
     proof, upstream = effective_view(proof), [effective_view(row) for row in upstream]
@@ -824,6 +853,8 @@ def public_diagnostics(payload, proof, *, upstream=(), visit=None, nodes=()):
                              r'source_verified\s*[:：]?\s*' + labelled + r'\s*[:=：]?\s*(?P<labelled>[0-9]{1,12})\s*[/,，]\s*'
                              + checked + r'\s*[:=：]?\s*(?P<checked>[0-9]{1,12})', clause, re.I)
         if not match:
+            dual_misses.append("put <Node>@<visit>: source_verified: labelled=N, checked=M on its own line "
+                               "with no introduction or trailing punctuation; use both counts from the same proof")
             return False
         rows = [dict(proof, node=current, visit=visit), *upstream]
         if match['node']:
@@ -853,7 +884,7 @@ def public_diagnostics(payload, proof, *, upstream=(), visit=None, nodes=()):
             if fenced or 'source_verified' not in line:
                 continue
             clauses = []
-            for sentence in re.split(r'[。；;]', line):
+            for sentence in (part for scope in _label_scopes(line) for part in re.split(r'[。；;]', scope)):
                 # Keep a verified historical-to-checked demotion together across its contrast.
                 parts = [sentence] if _demotion_disclosure(sentence, proof, upstream) else re.split(
                     r'[，,]\s*(?:但是|但|不过|然而|but\b|however\b)', sentence, flags=re.I)
@@ -888,9 +919,14 @@ def public_diagnostics(payload, proof, *, upstream=(), visit=None, nodes=()):
             if len(dual_misses) == misses:
                 claim_lines.append(n)
         if lines:
-            choices = ', '.join(ids[:12]) or '(none)'
-            hint = 'use the exact atomic ID, not its pre-split parent.'
-            if dual_misses:   # docs/05SoulRun 87: the claim_id hint misleads for a dual count; say which name or counts did not bind
-                hint = 'dual count: ' + '; '.join(dict.fromkeys(dual_misses)) + ('; otherwise ' + hint if claim_lines else '.')
-            issues.append(dict(code='SOURCE_VERIFICATION_UNBOUND', text=f'{field} lines {lines}: source_verified has no same-line checked claim_id; label binding unverified, not a semantic falsehood verdict. Checked IDs (first 12): {choices}; {hint}'))
+            hints = []
+            if dual_misses:
+                hints.append('dual count: ' + '; '.join(dict.fromkeys(dual_misses)) + '.')
+            if claim_lines:
+                choices = ', '.join(ids[:12]) or '(none)'
+                hints.append(f'Checked IDs (first 12): {choices}; use the exact atomic ID, not its pre-split parent.')
+            reason = 'has no same-line checked claim_id' if claim_lines else 'dual count did not bind'
+            issues.append(dict(code='SOURCE_VERIFICATION_UNBOUND',
+                               text=f'{field} lines {lines}: source_verified {reason}; label binding unverified, '
+                                    'not a semantic falsehood verdict. ' + ' '.join(hints)))
     return issues

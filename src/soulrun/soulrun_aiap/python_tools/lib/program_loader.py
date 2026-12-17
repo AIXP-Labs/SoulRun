@@ -518,6 +518,34 @@ def bound_module(program: Program, doc_name: str, task: str, node: str, steps=No
                 source_sha256=selected.source_sha256, terminals=terminals))
 
 
+def _filtered_calls(program, doc):
+    """Admit only matched, local bound calls with an explicit sender allowlist."""
+    from . import module_input_context as inputs
+    allowed = set()
+    if program.aisp_entry is None or doc is not program.entry:
+        return allowed
+    for node in doc.tasks.get('main', {}).get('nodes', {}):
+        fn = doc.functions.get(node)
+        if not isinstance(fn, dict) or 'context_filter' not in fn:
+            continue
+        try:
+            target = bound_module(program, doc.name, 'main', node)
+        except (ProgramError, aisop_parse.AisopFormatError):
+            continue
+        if not target or target['doc'] != doc.name or target['bound_call']['step'] != 'step1':
+            continue
+        callee = target['entry_node']
+        child = doc.functions.get(callee)
+        if (not isinstance(child, dict) or 'context_filter' not in child
+                or any(f.get('execute_mode', 'inline') != 'inline' or 'module_inputs' in f for f in (fn, child))
+                or any(name in task['nodes'] for name, owner in ((node, 'main'), (callee, target['task']))
+                       for task_name, task in doc.tasks.items() if task_name != owner)):
+            continue
+        if inputs.valid_pair(fn['context_filter'], child['context_filter']):
+            allowed.update((node, callee))
+    return allowed
+
+
 def delegate_closure(program: Program) -> dict:
     """Task-level module graph over all documents (R-16). Keys are 'doc:task'.
 
@@ -662,6 +690,7 @@ def analyze(program: Program, supported_protocol: str = SUPPORTED_PROTOCOL, *, e
                 if len(cands) > 1:
                     multi_candidates.append({"file": fname, "task": tname, "node": name, "candidates": cands})
         counts["functions"] += len(pd.functions)
+        filtered = _filtered_calls(program, pd)
         for name, fn in pd.functions.items():
             try:
                 desc = aisop_parse.describe_function(name, fn, pd.system.get("protocol"))
@@ -671,6 +700,8 @@ def analyze(program: Program, supported_protocol: str = SUPPORTED_PROTOCOL, *, e
                                  "detail": f"{fname}:{name}: {exc}"})
                 continue
             for key in desc["unsupported_reserved"]:
+                if key == "context_filter" and name in filtered:
+                    continue
                 if key == "map" and name == isolated_map_driver and fname == program.entry_file:
                     continue
                 findings.append({"code": "UNSUPPORTED_RESERVED_KEY", "severity": "FATAL", "detail": f"{fname}:{name} uses {key} (R-14)"})
@@ -838,7 +869,8 @@ def node_view(program: Program, node: str, task: str = "main", doc_name: str | N
         "type": parsed["node_types"].get(node), "label": parsed["node_labels"].get(node),
         "steps": described["steps"], "reserved": described["reserved"], "extra": described["extra"],
         "gate_sources": described["gate_sources"], "problems": described["problems"],
-        "unsupported_reserved": described["unsupported_reserved"],
+        "unsupported_reserved": [k for k in described["unsupported_reserved"]
+                                 if k != "context_filter" or node not in _filtered_calls(program, pd)],
         "module": dict(module, target=target) if module else None,
         "module_unresolved": target if (target and module is None) else None,
         "unresolved_native_call": unresolved,

@@ -242,3 +242,72 @@ def test_two_calls_at_once_do_not_mix_their_candidates(soulrun, agent):
     assert not errors
     expected = [["demo_aiap"], ["demo_aisp"], ["demo_aiap", "demo_aisp", "other_aiap"], ["other_aiap"]] * 3
     assert [results[f"thread-{i}"] for i in range(12)] == expected
+
+
+@pytest.mark.parametrize("case", ["shown", "wrong_id", "wrong_ref", "partial", "flush_error", "changed",
+                                  "unconfirmed", "control", "redirected", "already_shown", "another_run"])
+def test_bound_terminal_menu(soulrun, agent, case):
+    from io import StringIO
+
+    from test_same_node_gate_sources import proposal
+    from test_scoped_assertions import start
+
+    example = _load("minimal_host")
+    ctx, core = start(soulrun, agent, {"main": "graph TD\n    Ask[Ask] --> End((End))"},
+                      {"Ask": {"step1": "sys.io.confirm('Continue?')", "step2": "Report."}}, ["Ask"])
+    path = Path(ctx.cache_dir)
+    r = commit(soulrun, ctx, proposal(core.serve(path), 0, "Continue?", "accept"), "Ask")
+    q = r["gate"]["question_id"]
+    store = core.RunStore(path)
+    ref = r["gate"]["public_prompt_ref"]
+    menu = (store.public_dir / f"menu.{q}.txt").read_text(encoding="utf-8")
+    preview = ["Synthetic preview" + ("\x1b[2J" if case == "control" else "")]
+    order = []
+
+    class Screen(StringIO):
+        def isatty(self):
+            return case != "redirected"
+
+        def write(self, value):
+            order.append("write")
+            return super().write(value[:-1] if case == "partial" else value)
+
+        def flush(self):
+            order.append("flush")
+            if case == "flush_error":
+                raise BrokenPipeError
+
+    screen = Screen()
+
+    def observed(page):
+        assert order == ["write", "flush"] and page == screen.getvalue()
+        assert not store.read_json(store.gate_path(q))["delivered_at"]
+        order.append("seen")
+        if case == "changed":
+            preview[0] += "!"
+        return case != "unconfirmed"
+
+    def show():
+        return example.show_bound_menu(path, q + "0" if case == "wrong_id" else q,
+                                       ref + "x" if case == "wrong_ref" else ref,
+                                       lambda: preview[0], stream=screen, confirmed=observed)
+
+    if case == "another_run":
+        ref = ref.replace(f":{path.name}/", ":999/")
+    if case in {"shown", "already_shown"}:
+        show()
+        assert order == ["write", "flush", "seen"]
+        assert screen.getvalue() == preview[0] + "\n\n" + menu
+        assert store.read_json(store.gate_path(q))["delivered_at"]
+        if case == "already_shown":
+            with pytest.raises(RuntimeError):
+                show()
+            assert order == ["write", "flush", "seen"]
+    else:
+        with pytest.raises((RuntimeError, OSError)):
+            show()
+        assert not store.read_json(store.gate_path(q))["delivered_at"]
+        if case in {"control", "wrong_id", "wrong_ref", "redirected", "another_run"}:
+            assert not order
+    assert not store.read_json(store.gate_path(q)).get("answered_at")
+    assert not any(e["kind"] == "gate_answer" for e in core._read_ledger(store))

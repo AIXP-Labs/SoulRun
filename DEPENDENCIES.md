@@ -1,6 +1,14 @@
 # SoulRun Dependency Policy and Verified Baseline
 
-Dependency declarations and selected upstream metadata reviewed: 2026-11-11.
+### 1.0.4 local review (2026-12-16)
+
+The Windows Python 3.12.11 review used pip 26.3.1, build 1.6.1, hatchling 1.33.0 and twine 7.0.0.
+The SDK still requires no third-party packages at runtime. The 10 declared build and optional requirements
+were checked against their resolved versions. A point-in-time [OSV query](https://google.github.io/osv.dev/post-v1-querybatch/)
+returned no advisory IDs for 57 distinct package/version pairs (tool environment plus declared lower bounds).
+This is not a lock, a review of all allowed versions, or a guarantee for future installations.
+
+Earlier upstream metadata review: 2026-11-11.
 
 `pyproject.toml` is authoritative for dependency constraints. This inventory records the
 runtime promise (no dependencies), the development and release tools, the engine, what the
@@ -8,8 +16,8 @@ engine's text expects to find on a machine, the CI pins, and the commands requir
 
 For the Chinese version, see [DEPENDENCIES_CN.md](DEPENDENCIES_CN.md).
 
-SDK 1.0.3 retains the 1.0.2 constraints. `pytest-xdist` remains a development-only dependency. See the
-[local qualification summary](README.md#soulrun-103-local-qualification) for the current build scope.
+SDK 1.0.4 retains the 1.0.2 constraints. `pytest-xdist` remains a development-only dependency. See the
+[local qualification summary](README.md#soulrun-104-local-qualification) for the current build scope.
 The dated results below apply to their recorded inputs.
 
 ## 1. Version Policy
@@ -38,13 +46,16 @@ The dated results below apply to their recorded inputs.
 
 ## 2. Runtime Matrix
 
-| Surface | Supported range | Versions verified locally |
+| Surface | Supported range | Evidence and limits |
 |---|---|---|
 | SoulRun Python | `requires-python = ">=3.11"` declares a minimum, not an upper bound | SDK 1.0.3, 2026-12-12: Windows and Ubuntu (WSL) source suites on 3.11–3.15, installed wheel on 3.12. Python 3.16.0a2 was a targeted check only, not a CI target or full toolchain qualification. |
 | CI matrix | Source: Ubuntu and Windows × 3.11–3.15. Package: both × 3.12. | [12 jobs](.github/workflows/ci.yml). The Windows venv Map regression is a step in the package job. Verify the exact release commit separately. |
 | The `python` a model's shell finds (every engine tool in the entry-path form; a sub-agent's engine tools and a program's own `python ...` tools in every form) | a compatible Python; use an interpreter meeting SoulRun's declared minimum, and any program-specific requirements | reported by `soulrun --doctor`: none found is a `FAIL` in every form; discovery alone does not qualify a business program |
 
-The following is **2026-11-11 history**, not a measurement of SDK 1.0.3. The checks on digest `9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`
+For SDK 1.0.4, see the [qualification table](README.md#soulrun-104-local-qualification). It separates local
+Windows 3.12.11 checks from preview CI. Neither certifies a later change or the final release commit.
+
+The following is **2026-11-11 history**, not a measurement of SDK 1.0.3 or 1.0.4. The checks on digest `9e618ba59d3238058305a41778af6b1b03000107b0343633eb044cee0ad15d3b`
 ran each Ubuntu SDK line separately (911 passed / 4 skipped / 915 total) and Windows 3.12.9
 (912 passed / 3 skipped / 915 total). Windows 3.11–3.15 SDK and cold-install evidence is inherited from
 the exact unchanged payload. These local Python 3.15 results are not hosted-CI evidence or a support-policy change.
@@ -77,7 +88,7 @@ None. Installing SoulRun installs SoulRun and the engine files listed in its man
   It is not required to run SoulRun. If a requested zone cannot be read, the engine falls back to local time and
   `soulrun --doctor` warns.
 - **twine 7.0.0** strictly checked the prior frozen wheel and source archive, not artifacts for later prose changes.
-- The build backend is `hatchling>=1.31.0,<2`; the recorded build environment used 1.32.4.
+- The build backend is `hatchling>=1.31.0,<2`; the earlier build environment used 1.32.4.
 - These are separate recorded environments, not one tested lock. The 2026-10-14 clean Python 3.11.17
   environment previously resolved coverage 7.16.2, pytest 9.1.1, pytest-timeout 2.4.0, Ruff 0.16.10,
   tzdata 2026.5, build 1.6.1 and Twine 7.0.0; mypy 1.19.1 was in a separate Python 3.12 environment.
@@ -94,7 +105,7 @@ python -m pip check
 
 | Item | Value |
 |---|---|
-| Engine | SoulRun engine `1.0.3` (`soulrun.ENGINE_VERSION`) |
+| Engine | SoulRun engine `1.0.4` (`soulrun.ENGINE_VERSION`) |
 | Location | `src/soulrun/soulrun_aiap/`: the runtime files only, every one installed with the package |
 | Record | `src/soulrun/engine_manifest.json`: version, source form (`canonical` or `legacy-clean`), the SHA-256 of every file and the digest of the whole list |
 | Fingerprint | `soulrun --engine-info`: `installed_digest` as the manifest records it, and `installed_digest_now` worked out from the files themselves |
@@ -149,10 +160,15 @@ python src/soulrun/soulrun_aiap/tools/aiap_conformance_check.py src/soulrun/soul
 python tools/build_engine_node.py --check
 python -m ruff check src tests tools examples
 python tools/check_docs.py
-python -m pytest -rs
+python -m pytest -rs  # Ubuntu; on Windows add -n 3 --dist=load --maxschedchunk=4
+```
 
-# Package - CI's package job (Ubuntu and Windows, Python 3.12), in a checkout with no earlier dist/
-python -m pip install -e ".[release]"     # CI installs the same extra through tools/extra_requirements.py
+Package job (Python 3.12, Bash on both platforms): use a second clean checkout with no earlier `dist/`.
+Install the build tools without installing the source project. `RUNNER_TEMP` is provided by GitHub Actions.
+
+```bash
+python tools/extra_requirements.py release > "$RUNNER_TEMP/release-requirements.txt"
+python -m pip install -r "$RUNNER_TEMP/release-requirements.txt"
 python -m build
 python tools/check_dist.py                # every soulrun-* file in dist/
 python -m twine check --strict dist/*

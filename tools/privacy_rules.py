@@ -8,6 +8,8 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import unicodedata
+from collections.abc import Iterator
 from urllib.parse import unquote
 
 # Folders a package must never carry: caches, run data (the users' own words), kept engines, a repository.
@@ -15,17 +17,30 @@ CACHES = ("__pycache__", ".pytest_cache", ".execution_cache", ".ruff_cache", ".m
           ".engine_backups", ".git")
 PRIVATE_DIRS = frozenset({".claude", ".codex", ".gemini", ".opencode", ".cursor", ".vscode", ".idea",
                           ".ssh", ".aws", ".azure", ".kube", ".docker", ".private-evidence"})
-PRIVATE_CONFIG = {(".config", "gcloud"), (".config", "gh")}
+PRIVATE_CONFIG = {(".config", "gcloud"), (".config", "gh"), (".config", "opencode"),
+                  (".local", "share", "opencode")}
 LOCAL_PATTERNS = (".venv*", "venv", "venv-*", "env", ".wheel-smoke", ".tox", ".nox",
-                  "dist", "build", "release-dist", "release-dist-*", "htmlcov", "*.egg-info", "*.egg", "soulrun-message-*")
-PRIVATE_FILES = frozenset({".pypirc", ".npmrc", ".netrc", "_netrc", "auth.json", "credentials.json",
-                           ".git-credentials", ".envrc", ".envrc.local", ".claude.json", "auth.json.bak", "credentials.json.bak",
-                           "application_default_credentials.json", "service-account.json",
-                           "id_dsa", "id_ecdsa_sk", "id_ed25519_sk",
-                           "id_rsa", "id_ed25519", "id_ecdsa", ".coverage", "coverage.xml", "coverage.json",
-                           "junit.xml", "pytest-report.xml", ".ds_store", "thumbs.db", "desktop.ini"})
-PRIVATE_PATTERNS = ("junit[-_.]*.xml", "pytest-report[-_.]*.xml", "*.log.[0-9]*", ".claude.json.backup*",
-                    "soulrun-answer-*.txt", "soulrun-*.tar.gz", "*.whl", "*.swp", "*.swo", "*.py[cod]")
+                  "dist", "build", "release-dist", "release-dist-*", "htmlcov", "*.egg-info", "*.egg",
+                  "soulrun-message-*", "soulrun-smoke-*", "soulrun-preflight-*")
+LOGIN_FILES = frozenset({".pypirc", ".npmrc", ".netrc", "_netrc", ".git-credentials", ".claude.json",
+                         "auth.json", "credentials.json"})
+SSH_KEYS = frozenset({"id_dsa", "id_ecdsa_sk", "id_ed25519_sk", "id_rsa", "id_ed25519", "id_ecdsa"})
+LOCAL_CREDENTIALS = LOGIN_FILES | SSH_KEYS | {".envrc", ".envrc.local", "pip.ini", "application_default_credentials.json",
+                                              "service-account.json"}
+BACKUP_SUFFIXES = ("", "~", ".bak", ".old")
+PRIVATE_FILES = {base + suffix for base in LOCAL_CREDENTIALS for suffix in BACKUP_SUFFIXES} | {
+    ".env~", ".python_history", ".bash_history", ".zsh_history", "consolehost_history.txt",
+    ".coverage", "coverage.xml", "coverage.json", "junit.xml", "pytest-report.xml", ".ds_store", "thumbs.db", "desktop.ini",
+}
+GIT_CREDENTIALS = {"credentials" + suffix for suffix in BACKUP_SUFFIXES}
+PIP_CONFIGS = {"pip.conf" + suffix for suffix in BACKUP_SUFFIXES}
+LOGIN_BACKUPS = tuple(base + ".backup" for base in LOCAL_CREDENTIALS)
+KEY_TYPES = (".pem", ".key", ".p12", ".pfx")
+KEY_SUFFIXES = tuple(ext + suffix for ext in KEY_TYPES for suffix in BACKUP_SUFFIXES)
+LOG_SUFFIXES = (".log", ".log.old", ".log.gz", ".log.xz", ".log.bz2")
+PRIVATE_PATTERNS = ("junit[-_.]*.xml", "pytest-report[-_.]*.xml", "*.log.[0-9]*", "*.log-[0-9]*",
+                    "soulrun-answer-*.txt", "soulrun-*.tar.gz", "*.whl", "*.swp", "*.swo", "*.py[cod]",
+                    *(f"*{ext}.backup*" for ext in KEY_TYPES))
 SQLITE_SIDECARS = tuple(f".{ext}-{kind}" for ext in ("db", "sqlite", "sqlite3") for kind in ("wal", "shm", "journal"))
 
 
@@ -33,14 +48,26 @@ def cache_path(name: str) -> bool:
     return any(part in CACHES for part in name.casefold().split("/"))
 
 
+def _local_config(parts: list[str], i: int) -> bool:
+    """Match credentials and pip.conf only in their local configuration directories."""
+    base = parts[i]
+    parent = parts[max(0, i - 2):i]
+    if parent == [".config", "git"]:
+        return base.startswith("credentials.backup") or base in GIT_CREDENTIALS
+    return (base in PIP_CONFIGS or base.startswith("pip.conf.backup")) and (
+        parent == [".config", "pip"] or parent[-1:] == [".pip"])
+
+
 def private_file(name: str) -> bool:
     """Refuse local files by name, including files disguised as directories."""
     parts = name.casefold().split("/")
     for i, base in enumerate(parts):
-        if (base == ".env" or base.startswith(".env.") and base != ".env.example"
+        if base == ".env.example" and i == len(parts) - 1:
+            continue
+        if (base == ".env" or base.startswith(".env.") or _local_config(parts, i)
+                or base.startswith(LOGIN_BACKUPS) or base.endswith(KEY_SUFFIXES)
                 or base in PRIVATE_FILES or base.startswith(".coverage.") or base.endswith(SQLITE_SIDECARS)
-                or (base == "credentials" and i >= 2 and parts[i - 2:i] == [".config", "git"])
-                or base.endswith((".pem", ".key", ".p12", ".pfx", ".log")) or ".private." in base
+                or base.endswith(LOG_SUFFIXES) or ".private." in base
                 or any(fnmatch.fnmatchcase(base, pat) for pat in PRIVATE_PATTERNS)):
             return True
     return False
@@ -49,9 +76,13 @@ def private_file(name: str) -> bool:
 def private_directory(names: list[str]) -> bool:
     for name in names:
         parts = name.casefold().split("/")
+        # Interrupted engine replacement: source checkout/sdist versus installed wheel.
+        package = parts[1:3] if parts[0] == "src" else parts[:2]
+        if package in (["soulrun", "soulrun_aiap.new"], ["soulrun", "soulrun_aiap.old"]):
+            return True
         if any(part in PRIVATE_DIRS or any(fnmatch.fnmatchcase(part, p) for p in LOCAL_PATTERNS) for part in parts):
             return True
-        if any(pair in PRIVATE_CONFIG for pair in zip(parts[:-1], parts[1:], strict=True)):
+        if any(tuple(parts[i:i + size]) in PRIVATE_CONFIG for i in range(len(parts)) for size in (2, 3)):
             return True
     return False
 
@@ -82,9 +113,9 @@ HOME_PATHS = (
     re.compile(r"\\\\wsl(?:\$|\.localhost)\\", re.I),                              # a WSL file share
 )
 
-EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 ALLOWED_EMAILS = {"noreply@soulrun.dev", "user@example.com"}
-URL_USERINFO = re.compile(r"""\b(?:https?|ftp)://[^\s/@?#<>"']+@""", re.I)
+URL_USERINFO = re.compile(r"""\b(?:https?|ftp|wss?|postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?)://[^\s/@?#<>"']+@""", re.I)
 PERSONAL_SID = re.compile(r"\bS-1-5-21(?:-\d+){4}\b", re.I)
 
 
@@ -110,6 +141,8 @@ def home_paths(text: str) -> list[tuple[str, int]]:
 
 def emails(text: str) -> list[tuple[str, int]]:
     """(address, offset) of every e-mail address that is not one of SoulRun's own."""
+    if "@" not in text:
+        return []
     return [(m.group(0), m.start()) for m in EMAIL.finditer(text)
             if m.group(0).lower() not in ALLOWED_EMAILS]
 
@@ -123,12 +156,24 @@ def contains_private_word(text: str) -> bool:
     return any(word.strip().casefold() in lowered for word in markers.split(",") if word.strip())
 
 
+def scan_views(text: str) -> Iterator[str]:
+    """Always keep the original boundaries. Decode once; never rewrite source or link targets."""
+    yield text
+    folded = unicodedata.normalize("NFKC", text)
+    if folded != text:
+        yield folded
+    if "%" in folded:
+        decoded = unicodedata.normalize("NFKC", unquote(folded))
+        if decoded != folded and decoded != text:
+            yield decoded
+
+
 def sensitive_label(value: str) -> bool:
-    """Whether diagnostic text would disclose a value flagged by the privacy rules."""
-    text = unquote(value)
-    return bool(credentials(text) or home_paths(text) or emails(text) or URL_USERINFO.search(text)
-                or PERSONAL_SID.search(text) or contains_private_word(text)
-                or any(ord(c) < 32 or ord(c) == 127 for c in text))
+    """Do not echo private values, control characters or directional overrides."""
+    return any(credentials(text) or home_paths(text) or emails(text) or URL_USERINFO.search(text)
+               or PERSONAL_SID.search(text) or contains_private_word(text)
+               or re.search(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]", text)
+               for text in scan_views(value))
 
 
 def safe_label(value: str) -> str:

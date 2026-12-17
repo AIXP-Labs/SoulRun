@@ -6,7 +6,7 @@ import re
 import stat
 
 NAME = 'soulrun_aiap'
-VERSION = '1.0.3'
+VERSION = '1.0.4'
 HOMEPAGE = 'https://soulrun.dev'
 LICENSE_URL = 'https://github.com/AIXP-Labs/SoulRun/blob/main/LICENSE'
 COPYRIGHT = 'Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev'

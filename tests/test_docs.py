@@ -351,7 +351,11 @@ def _assert_ecosystem_policy(name: str, mine: str, theirs: dict, package: str) -
     mine_headings = re.findall(r"^##+ .+$", mine, re.M)
     assert len(mine_headings) == len(set(mine_headings)), "duplicate local policy heading"
     assert len(theirs["headings"]) == len(set(theirs["headings"])), "duplicate external policy heading"
-    assert theirs["last_line"].startswith("Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulBot V")
+    # SoulBot's policy pages no longer include a version. Keep the whole footer exact in both forms.
+    assert re.fullmatch(
+        r"Align Axiom 0: Human Sovereignty and Wellbeing\.(?: Version: SoulBot V[0-9]+\.[0-9]+\.[0-9]+\.)? www\.soulbot\.dev",
+        theirs["last_line"],
+    )
     assert mine.rstrip().splitlines()[-1] == f"Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V{package}. www.soulrun.dev"
     missing = {h for h in theirs["headings"] if h.replace("SoulBot", "SoulRun") not in mine.splitlines()}
     assert missing <= NOT_SOULRUNS.get(name, set()), missing
@@ -379,6 +383,19 @@ def test_current_changelog_keeps_bilingual_release_scope_and_legacy_anchors():
     text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     current, history = text.split('<a id="101---unreleased"></a>', 1)
     assert history.lstrip().startswith("## [1.0.1]")
+    heading = "## [1.0.4] - Released (2026-12-16)"
+    assert [line for line in text.splitlines() if line.startswith("## [1.0.4]")] == [heading]
+    assert CHECK.anchors(ROOT / "CHANGELOG.md", {}) >= {
+        "unreleased", "104---unreleased", "104---released-2026-12-16",
+    }
+    latest = current.split(heading + "\n", 1)[1].split('<a id="103---unreleased">', 1)[0]
+    sections_104 = latest.split("\n### ")[1:]
+    assert sections_104
+    for section in sections_104:
+        pairs = re.findall(r"^- \*\*(EN|中文)\*\*", section, re.M)
+        assert pairs and pairs == ["EN", "中文"] * (len(pairs) // 2)
+    for term in ("ENGINE_BUILD_MISMATCH", "submit_input", "source_verified", "context_filter", "on_error"):
+        assert latest.count(term) == 2, term
     heading = "## [1.0.3] - Released (2026-12-12)"
     assert [line for line in current.splitlines() if line.startswith("## [1.0.3]")] == [heading]
     revision = current.split(heading + "\n", 1)[1].split('<a id="102---unreleased">', 1)[0]
@@ -413,9 +430,13 @@ def test_current_changelog_keeps_bilingual_release_scope_and_legacy_anchors():
 
 
 def test_current_docs_agree_on_release_and_host_boundaries():
-    for name in ("README.md", "README_CN.md", "GUIDE.md", "docs/README.md", "CONTRIBUTING.md", "CONTRIBUTING_CN.md"):
+    for name in ("README.md", "README_CN.md", "INSTALL.md", "GUIDE.md", "docs/README.md",
+                 "CONTRIBUTING.md", "CONTRIBUTING_CN.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
-        assert text.count("CHANGELOG.md#103---released-2026-12-12") == (2 if name == "docs/README.md" else 1), name
+        assert text.count("CHANGELOG.md#104---released-2026-12-16") == (2 if name == "docs/README.md" else 1), name
+        assert "CHANGELOG.md#104---unreleased" not in text, name
+        if name in ("README.md", "README_CN.md"):
+            assert text.count("CHANGELOG.md#103---released-2026-12-12") == 1, name
         assert "CHANGELOG.md#103---unreleased" not in text, name
     for name in ("README.md", "README_CN.md", "GUIDE.md", "docs/README.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
@@ -427,6 +448,22 @@ def test_current_docs_agree_on_release_and_host_boundaries():
     for name in ("README.md", "README_CN.md", "GUIDE.md", "src/soulrun/guide.txt"):
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "SOULRUN_MANAGED_CACHE_PARENT" in text and "response_persisted=False" in text, name
+
+
+def test_release_channels_match_sdk_and_changelog():
+    version, _ = CHECK.current_versions(ROOT)
+    for name in ("CHANGELOG.md", "README.md", "README_CN.md", "INSTALL.md", "GUIDE.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        if name == "CHANGELOG.md":
+            text = text.split('<a id="103---unreleased">', 1)[0]
+        assert f'python -m pip install "soulrun=={version}"' in text, name
+        assert "not yet released" not in text and "尚未发布" not in text, name
+        if name != "GUIDE.md":
+            assert "2026-12-16" in text, name
+            assert f"https://github.com/AIXP-Labs/SoulRun/releases/tag/v{version})" in text, name
+            assert f"https://pypi.org/project/soulrun/{version}/)" in text, name
+        if name in ("INSTALL.md", "GUIDE.md"):
+            assert f'git+https://github.com/AIXP-Labs/SoulRun.git@v{version}"' in text, name
 
 
 def test_local_artifact_examples_select_exact_current_archives():
@@ -502,3 +539,27 @@ def test_local_privacy_words_are_not_echoed_by_document_checks(tmp_path, monkeyp
     findings = CHECK.scan_file(page, tmp_path)
     assert [f.kind for f in findings] == ["local-id"]
     assert "synthetic-host" not in str(findings).casefold()
+
+
+def test_encoded_trace_keeps_the_source_line_without_echo(tmp_path):
+    value = 'private' + '%40' + 'example.org'
+    page = tmp_path / 'page.md'
+    page.write_text('heading%0A\n\n' + value, encoding='utf-8')
+    findings = CHECK.scan_file(page, tmp_path)
+    assert [(f.line, f.kind) for f in findings] == [(3, 'email')]
+    assert value not in str(findings) and 'private@' not in str(findings)
+
+
+@pytest.mark.parametrize('relative', ['.codex/run.md', '.private-evidence', '../outside.md', '.env'])
+def test_explicit_documents_cannot_bypass_private_exclusions(tmp_path, monkeypatch, relative, capsys):
+    root = tmp_path / 'repo'
+    root.mkdir()
+    target = root / relative
+    page = target / 'run.md' if relative == '.private-evidence' else target
+    page.parent.mkdir(exist_ok=True, parents=True)
+    page.write_text('synthetic', encoding='utf-8')
+    monkeypatch.setattr(CHECK, 'ROOT', root)
+    monkeypatch.setattr(Path, 'read_text', lambda *_a, **_k: pytest.fail('private input opened'))
+    assert CHECK.main([str(target)]) != 0
+    output = capsys.readouterr()
+    assert relative not in output.err + output.out and str(root) not in output.err + output.out

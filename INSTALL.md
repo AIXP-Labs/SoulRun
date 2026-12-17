@@ -3,11 +3,20 @@
 本文档覆盖安装、从源码开发、构建安装包、产物验证以及 PyPI 发布。依赖版本与升级策略见 [DEPENDENCIES_CN.md](DEPENDENCIES_CN.md) 与
 [DEPENDENCIES.md](DEPENDENCIES.md)。
 
-> **本指南对应 SoulRun V1.0.3。** 用 SoulRun 的人从 PyPI 或 GitHub 安装（第二节）；要改 SoulRun 本身、构建或发布的人，从本仓库的
+> **本指南对应 SoulRun V1.0.4。** 用 SoulRun 的人从 PyPI 或 GitHub 安装（第二节）；要改 SoulRun 本身、构建或发布的人，从本仓库的
 > 源码安装（第三节起）。
 
-当前 [1.0.3 本地验收范围](README_CN.md#soulrun-103-本地验收范围)记录当前包和引擎。旧验收制品和本机用户安装仍对应各自的字节，
-正式发布输入须以实际构建验收。
+**[SoulRun 1.0.4](CHANGELOG.md#104---released-2026-12-16) · 2026-12-16**：
+[GitHub v1.0.4](https://github.com/AIXP-Labs/SoulRun/releases/tag/v1.0.4) 与
+[PyPI 1.0.4](https://pypi.org/project/soulrun/1.0.4/) 对应同一版本。
+[验收记录](README_CN.md#soulrun-104-本地验收范围)按当时的输入列出测试结果。根据你的目的选择起点：
+
+| 目的 | 起点 | 如何确认 |
+|---|---|---|
+| 安装已发布版本 | [第二节](#二安装升级与卸载) | 在宿主解释器中核对导入位置、版本和内核摘要 |
+| 开发或运行测试 | [第三节](#三从源码安装开发) | 使用独立环境，以源码运行检查 |
+| 验收本地制品 | [第七节](#七构建与产物验证) | 在全新环境安装已核对 SHA-256 的 wheel，不能使用可编辑安装 |
+| 维护者准备发布 | [第六节](#六发布前门禁)起 | 核对准确提交、制品和 TestPyPI 回读结果；构建不代表获准上传 |
 
 ---
 
@@ -17,10 +26,10 @@
 
 - Python 3.11 或更高版本（`requires-python = ">=3.11"`）
 - Windows、Ubuntu 各配置 Python 3.11–3.15 源码测试及一项 3.12 打包任务。这不是 Python 版本上界，准确发布提交的 12 项远端结果须另行核验。
-  不同源码摘要、文档修订与已安装包不能只凭同一版本号继承资格；实际环境和日期见[当前本地验收](README_CN.md#soulrun-103-本地验收范围)及
+  不同源码摘要、文档修订与已安装包不能只凭同一版本号继承资格；实际环境和日期见[当前本地验收](README_CN.md#soulrun-104-本地验收范围)及
   [依赖运行矩阵](DEPENDENCIES_CN.md#2-运行矩阵)。
 - 推荐在虚拟环境中安装。Windows CPython 的有界 Map 仍核对实际工作进程的 PID；
-  1.0.3 直接启动对应的基础解释器并保留虚拟环境。SDK 1.0.2 和 1.0.3 均带内核 1.0.3，
+  1.0.4 直接启动对应的基础解释器并保留虚拟环境。SDK 1.0.2 和 1.0.3 均带内核 1.0.3，
   但构建摘要不同，未完成的运行必须保留原环境。
 
 ```bash
@@ -42,7 +51,7 @@ python -m venv .venv
 
 ### Windows运行目录权限
 
-1.0.3 保留既有私有创建策略，受限令牌下默认目录问题尚未修复；父目录探针成功不保证新目录可用。需要预建专用空目录时，须先核对宿主许可
+1.0.4 保留既有私有创建策略，受限令牌下默认目录问题尚未修复；父目录探针成功不保证新目录可用。需要预建专用空目录时，须先核对宿主许可
 及实际隐私权限，不提权或扩大已有ACL。详见[运行目录权限](README_CN.md#windows运行目录权限)。
 
 ### 1.3 Windows 上的时区数据
@@ -66,22 +75,26 @@ python -m pip install tzdata
 
 ## 二、安装、升级与卸载
 
-稳定发行版应固定到已核验的 PyPI 版本或 GitHub 标签／完整提交。以下尖括号内为占位符，须先替换。
-要复现指定的 1.0.3 构建，请使用已核对 SHA-256 的 wheel 或获准源码。发行记录不等于包索引已有文件。
+以下命令分别安装 PyPI 正式包、GitHub 对应标签的源码或已核验的本地 wheel。
+对比构建时请在全新虚拟环境安装，不要用已有环境的“已满足要求”判断安装成功。
+先比对独立保存的制品 SHA-256，再核对实际导入位置和内核摘要；不要把旧缓存移给另一个构建继续执行。
 官方源没有对应文件时，不要改用来历不明的包源。
 GitHub 的 `main` 不断变化，仅用于安装开发源码，不等同于已发布制品。
 
-在独立环境中按用途选一条。已有同版本安装可能满足 pip 的要求，不能据此证明刚刚装了指定文件。
+按用途选一条。安装 GitHub 源码需要 Git；只想使用 SoulRun 时，优先选第一条。
 
 ```bash
-python -m pip install "soulrun==<已发布版本>"
-python -m pip install "git+https://github.com/AIXP-Labs/SoulRun.git@<已核验的标签或完整提交>"
-python -m pip install --no-index --no-deps "release-dist/soulrun-1.0.3-py3-none-any.whl"   # 本地候选；先核对路径及 SHA-256
+python -m pip install "soulrun==1.0.4"
+python -m pip install "git+https://github.com/AIXP-Labs/SoulRun.git@v1.0.4"
+python -m pip install --no-index --no-deps "release-dist/soulrun-1.0.4-py3-none-any.whl"   # 本地候选；先核对路径及 SHA-256
 ```
 
-装好以后，用宿主实际使用的解释器核对。以下自检假定已进入可信的代理目录，而不是源码仓库：
+安装后，进入可信的代理目录，使用与宿主相同的解释器和环境。第一条命令打印本机路径，仅供本地核对。
+核对导入位置，避免误用另一个虚拟环境或同名模块。已在运行的宿主需要在其进程内核实，不能靠另一个终端推断。
 
 ```bash
+python -c "import sys, soulrun; print(sys.executable); print(soulrun.__file__)"
+python -m pip check
 python -m soulrun --version
 python -m soulrun --verify-engine
 python -m soulrun --engine-info
@@ -95,15 +108,16 @@ python -m soulrun --doctor
   写入探针会创建临时文件并尝试删除，不会启动运行。若运行目录不存在，只测试最近的已存在父目录。
   有 `FAIL` 时退出码为 1，只有 `WARN` 时为 0；继续前请核实警告。
 
-升级：
+**升级前先处理未完成的运行。** 在原环境完成或结束，或保留原 SDK、引擎构建、程序、缓存根和会话供恢复。
+1.0.4 不接续也不结束异构建或构建未知的未完成运行，即使引擎版本号相同、用户明确回复「取消」。
+人的回合收到 `ENGINE_BUILD_MISMATCH` 的问题（`endable=False`），非人回合直接报同名错误。
+原环境无法恢复时，保留旧场，新工作另开会话。需要并行保留多个构建的宿主可参考[受管缓存根](README_CN.md#受管缓存根)。
+
+确认目标环境不再承担旧场后才升级，升级后重复上面的核查：
 
 ```bash
-python -m pip install --upgrade "soulrun==<已发布版本>"
+python -m pip install --upgrade "soulrun==1.0.4"
 ```
-
-升级前保留能恢复原 SDK、引擎构建、缓存根和会话的资料。1.0.3 不接续也不结束异构建或构建未知的未完成运行，
-即使引擎版本号相同、用户明确回复「取消」。人的回合收到 `ENGINE_BUILD_MISMATCH` 的问题（`endable=False`），
-非人回合直接报同名错误。要继续或结束旧场，回到它的原环境；原环境不可用就保留旧场，新工作另开会话。
 
 卸载：
 
@@ -111,8 +125,8 @@ python -m pip install --upgrade "soulrun==<已发布版本>"
 python -m pip uninstall soulrun
 ```
 
-卸载只删包本身。**运行数据不在包里**：各代理目录下的 `.soulrun_cache`（或你指定的 `soulrun_cache_dir`）原样留着，要删请手动删；
-删掉它就删掉了其中所有运行，包括没跑完的。
+卸载不会删除运行记录。默认数据在各代理目录的 `.soulrun_cache`；指定缓存根或使用受管目录时，
+请按原宿主配置定位。不要为排查安装问题删除运行根，其中可能仍有待答问题、已接受结果和敏感输入。
 
 ---
 
@@ -184,7 +198,8 @@ uvx --from . soulrun --doctor --agent-dir <代理目录>
 
 ## 六、发布前门禁
 
-在仓库根目录，按顺序全部通过：
+在与待发布版本匹配的干净源码副本中，按顺序执行。以下命令是源码验收，不是安装态验收。
+每步失败都应停止。不要让 `SOULRUN_TEST_INSTALLED` 或另一个环境的 `PYTHONPATH` 干扰来源核对。
 
 ```bash
 python -m pip install -e ".[dev,release]"
@@ -204,7 +219,8 @@ python -m pytest -rs
   逐个文件和总摘要、引擎版本、只含运行要用的文件、没有符号链接，以及隐私；再按来源形式查：`canonical` 核对引擎的身份和版本、
   LICENSE 与 NOTICE、契约清单的摘要；`legacy-clean` 还要通过 `tools/clean_engine.py` 的历史检查。来源形式不明或核对失败一律报错，
   不会改用另一种形式。
-- Windows 和 Linux 都跑过（Linux 可以从源码包在 WSL 里跑）。
+- Windows 和 Ubuntu 分别执行。复现 Windows CI 时，最后一条用 `python -m pytest -rs -n 3 --dist=load --maxschedchunk=4`；
+  Ubuntu 串行。按平台记录通过、失败和跳过原因。源码包在 WSL 上的本地结果不能代替远端作业。
 - README 的「Verified Test Baseline」按这次构建更新，测试数量写明日期、环境和范围；CHANGELOG 记下这一版的变化，发布时在版本标题
   写上发布日期。
 - 引擎是要发布的那一份（`soulrun --engine-info` 看版本和指纹）。
@@ -213,35 +229,48 @@ python -m pytest -rs
 
 ## 七、构建与产物验证
 
-构建到一个新的空目录（下面用 `release-dist`），不和以前构建留下的文件放在一起：同名的旧文件内容可能不同。下文以本轮候选
-`1.0.3` 为例，必须选用与本轮冻结清单一致的两个文件：
+**先核输入，再建包。** 从已审查的公开清单准备独立源码副本。`tests/`、`tools/`、`docs/` 和 `examples/`
+都可能进入源码包；未跟踪文件也可能被打包。仅仅新建输出目录，不能排除工作树里的私有材料。
+用独立的 Python 3.12 构建环境，按 `pyproject.toml` 安装发布工具。不要在验收 wheel 的环境里安装可编辑源码。
+
+以下假定 `release-dist` 是本次专用的新目录。若目录已经存在且有文件，换一个目录并同步更改下文路径，不覆盖旧制品：
 
 ```bash
 python -m build --outdir release-dist
-python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
-python -m twine check --strict release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+python tools/check_dist.py release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
+python -m twine check --strict release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
 ```
 
-记下两个文件各自的大小和 SHA-256（PowerShell 用 `Get-FileHash -Algorithm SHA256`，Bash 可用 `sha256sum`）。
-测试和上传都只选这两个文件。即使版本号、文件名和内核摘要相同，不同平台构建的 wheel 也可能因归档元数据而有不同的 SHA-256。
-不要将一份文件的验收结果套用到另一份，不要用 `dist/*` 这样的通配。
+记录两份文件各自的大小和 SHA-256（PowerShell：`Get-FileHash -Algorithm SHA256`；Bash：`sha256sum`）。
+核对以下三项，任何一项不符都先停止：
+
+1. 源码包去掉唯一根目录前缀，单列生成的 `PKG-INFO`，逐项核对剩余路径与原始字节的 SHA-256。不得漏项、多项或出现重复成员。
+2. 核对 `PKG-INFO` 和 wheel 的 `METADATA`，包括版本、项目身份、依赖及长说明。长说明是链接转换后的英文 README，
+   不应直接拿 Markdown 源文件的摘要与它比较。
+3. 用相同工具链从该源码包复建 wheel，比对安装文件，尤其是 `guide.txt` 和内核清单。
+   同一版本的不同归档可能因平台元数据而字节不同，不能将另一份文件的验收结果套用到原件。
+
+上传只选这两份已核验的原件，不使用 `dist/*`。如果输入改变，应改用新目录构建并重新核对。
 
 `tools/check_dist.py` 在下面任何一种情况下报错：wheel 里的引擎文件不是清单里「随包安装」的那一批；缺了 SoulRun 自己必需的文件；
 带进了缓存、运行数据、留底的引擎、仓库文件夹或 `.env` 文件；带了 SoulRun 不发的文件；出现运行时依赖；长说明里还有相对链接；
 某个文件里有凭据、个人目录的路径、不在名单上的邮箱，或者源码包的压缩包头里记了用户名。想额外查非秘密标识而不写进源码：
 
 ```bash
-SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
 ```
 
 命令历史、进程环境可能保留这些值；不要把真实令牌放进示例、命令参数或日志。检查未命中也不证明所有历史或任意未来输入安全。
 
-然后在一个**干净的环境**里只装 wheel，对着装好的副本跑测试：
+在**另一个全新环境**里只从本次 wheel 安装 SoulRun，另装该 wheel 声明的 `dev` 测试工具。
+从同一份已审源码根目录运行测试，不要设置指向 `src` 的 `PYTHONPATH`。以下为 Bash 示例，逐步检查退出状态，失败时停止：
 
 ```bash
 check=$(mktemp -d) || exit 1
 python -m venv "$check"
-"$check/bin/python" -m pip install "release-dist/soulrun-1.0.3-py3-none-any.whl[dev]"
+"$check/bin/python" -m pip install "release-dist/soulrun-1.0.4-py3-none-any.whl[dev]"
+"$check/bin/python" -m pip check
+"$check/bin/python" -c "import soulrun; print(soulrun.__file__)"
 "$check/bin/python" -m soulrun --version
 "$check/bin/python" -m soulrun --verify-engine
 SOULRUN_TEST_INSTALLED=1 "$check/bin/python" -m pytest -rs
@@ -255,8 +284,12 @@ $check = Join-Path $env:TEMP ("sr-" + [guid]::NewGuid().ToString("N").Substring(
 py -3.12 -m venv $check
 if ($LASTEXITCODE) { throw "venv" }
 $py = Join-Path $check "Scripts\python.exe"
-& $py -m pip install "release-dist/soulrun-1.0.3-py3-none-any.whl[dev]"
+& $py -m pip install "release-dist/soulrun-1.0.4-py3-none-any.whl[dev]"
 if ($LASTEXITCODE) { throw "install" }
+& $py -m pip check
+if ($LASTEXITCODE) { throw "dependencies" }
+& $py -c "import soulrun; print(soulrun.__file__)"
+if ($LASTEXITCODE) { throw "import" }
 & $py -m soulrun --version
 if ($LASTEXITCODE) { throw "version" }
 & $py -m soulrun --verify-engine
@@ -284,8 +317,11 @@ README 或其他打包输入有变化时，保留旧包，在新的空目录重�
 正式发布前必须完成 TestPyPI 验证。获维护者明确授权后，只上传第七节验过、且与冻结清单匹配的两份文件：
 
 ```bash
-python -m twine upload --repository testpypi release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+python -m twine upload --repository testpypi release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
 ```
+
+若上传返回 403 或只成功一份，停止发布。只在本机核对目标索引、项目权限和该索引专用的凭据，查明已接收的文件。
+不要用正式 PyPI 代替 TestPyPI，不把重试、同名或跳过已有文件当成核验成功。
 
 从 TestPyPI 下载这个版本的 wheel 和源码包到新目录，逐份与第七节的大小和 SHA-256 比对。
 一致后，在干净环境中用 `python -m pip install --no-index --no-deps "<已核验的下载 wheel 路径>"` 安装下载的 wheel，
@@ -305,13 +341,13 @@ python -m twine upload --repository testpypi release-dist/soulrun-1.0.3-py3-none
 - 检查实际上传目标，确保它是正式 PyPI，且不把令牌放进命令行。条件不满足就停止。
 
 ```bash
-python -m twine upload --repository-url https://upload.pypi.org/legacy/ release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+python -m twine upload --repository-url https://upload.pypi.org/legacy/ release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
 ```
 
 发布后：
 
 1. 从正式 PyPI 回读元数据（作者、网址、说明）及两份文件，分别比对大小和 SHA-256。
-2. 在两个干净环境中分别从 PyPI 的固定版本（`python -m pip install "soulrun==1.0.3"`）和 GitHub 的已核验标签或完整提交安装。
+2. 在两个干净环境中分别从 PyPI 的固定版本（`python -m pip install "soulrun==1.0.4"`）和 GitHub 的已核验标签或完整提交安装。
    两边按第二节核对 SDK 版本、内核版本、本地完整性和构建摘要。
 3. 不要覆盖同名文件。若要更改已上传的内容，提高版本号并重新验收。将来验证预发布版时也要指定准确版本，
    不能仅凭 `--pre` 推定安装的是哪一版。
@@ -333,9 +369,9 @@ python -m twine upload --repository-url https://upload.pypi.org/legacy/ release-
 
 | 方式 | 命令 | 用途 |
 |---|---|---|
-| PyPI | `python -m pip install "soulrun==<已发布版本>"` | 固定正式发行版 |
-| GitHub | `python -m pip install "git+https://github.com/AIXP-Labs/SoulRun.git@<已核验的标签或完整提交>"` | 固定发布源码；不把开发分支当发行版 |
-| 升级 | `python -m pip install --upgrade "soulrun==<已发布版本>"` | 换到已核验的 PyPI 版本 |
+| PyPI | `python -m pip install "soulrun==1.0.4"` | 固定正式发行版 |
+| GitHub | `python -m pip install "git+https://github.com/AIXP-Labs/SoulRun.git@v1.0.4"` | 固定发布源码；不把开发分支当发行版 |
+| 升级 | `python -m pip install --upgrade "soulrun==1.0.4"` | 换到已核验的 PyPI 版本 |
 | pipx / uvx | `pipx install soulrun`、`uvx --from soulrun soulrun` | 只要命令、不装进当前环境（不在测试里） |
 | 源码，可编辑 | `python -m pip install -e .` | 开发 |
 | 源码，带测试工具 | `python -m pip install -e ".[dev]"` | 开发、跑测试 |
@@ -361,7 +397,7 @@ python -m twine upload --repository-url https://upload.pypi.org/legacy/ release-
 ### Q3：卸载以后运行还在吗？
 
 在。运行保存在 `soulrun_cache_dir`，不在包里。恢复原构建、缓存根及会话是必要条件，不保证可以直接继续。
-仍须通过当前状态和授权检查。构建不同或不明时，见第二节「升级」。
+仍须通过当前状态和授权检查。构建不同或不明时，见第二节「升级前先处理未完成的运行」。
 
 ### Q4：可以只装 wheel、不要源码吗？
 

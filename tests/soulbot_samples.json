@@ -367,7 +367,7 @@
     "## Enforcement Responsibilities",
     "## Reporting"
    ],
-   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulBot V1.0.0. www.soulbot.dev"
+   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. www.soulbot.dev"
   },
   "CONTRIBUTING.md": {
    "headings": [
@@ -384,7 +384,7 @@
     "## Code of Conduct",
     "## License of Contributions"
    ],
-   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulBot V1.0.0. www.soulbot.dev"
+   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. www.soulbot.dev"
   },
   "CONTRIBUTING_CN.md": {
    "headings": [
@@ -401,7 +401,7 @@
     "## 行为准则",
     "## 贡献的许可"
    ],
-   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulBot V1.0.0. www.soulbot.dev"
+   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. www.soulbot.dev"
   },
   "GOVERNANCE.md": {
    "headings": [
@@ -416,7 +416,7 @@
     "## Release Evidence and Authorization",
     "## Communication"
    ],
-   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulBot V1.0.0. www.soulbot.dev"
+   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. www.soulbot.dev"
   },
   "SECURITY.md": {
    "headings": [
@@ -424,14 +424,16 @@
     "## Scope",
     "## Handling a Suspected Disclosure",
     "## Supported Versions",
+    "## Before sharing a workspace or package",
     "## Deployment Baseline",
     "## 报告漏洞",
     "## 范围",
     "## 疑似泄露的处置",
     "## 支持版本",
+    "## 共享工作区或软件包前",
     "## 部署基线"
    ],
-   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulBot V1.0.0. www.soulbot.dev"
+   "last_line": "Align Axiom 0: Human Sovereignty and Wellbeing. www.soulbot.dev"
   }
  },
  "license_as_soulruns_sha256": "2da71b3c693a8018130ccc2479b53044f6169f53b49842594db67833c7578bb5"

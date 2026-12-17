@@ -513,7 +513,8 @@ def _gate_hold(cache_dir: Path, index: dict, message: str, question_id: str, *, 
     (pending_message, as an interrupted run keeps one), the turn is recorded (entry_mode gate_hold) and the returned context says so."""
     engine_core.set_host_fields(cache_dir, last_turn_at=now_iso(), origin_channel=origin_channel or None, requested_model=requested_model,
                                 host_fences=fences, host_tools=tools, entry_mode="gate_hold")
-    _write_lifecycle(cache_dir, last_turn_at=now_iso(), entry_mode="gate_hold", pending_message=message, **_uid(user_id))
+    owner = {} if (index.get("gate") or {}).get("kind") == "input" else _uid(user_id)
+    _write_lifecycle(cache_dir, last_turn_at=now_iso(), entry_mode="gate_hold", pending_message=message, **owner)
     return _ctx(cache_dir, engine_core_index(cache_dir), "gate_hold", requested_model,
                 {"gate_hold": True, "hold_reason": "machine_message", "question_id": question_id,
                  "public_note": GATE_HOLD_NOTES[stop_flow._lang(index)]})
@@ -710,12 +711,29 @@ def prepare_execution_context(user_message: str, engine_aiap_dir: str | Path, se
             # the run that never stopped, waiting at that stop, holds it
             return _gate_hold(latest, latest_index, message, _cut_off_stop_id(latest) or qid, origin_channel=origin_channel,
                               requested_model=requested_model, fences=fences, tools=tools, user_id=user_id)
-        answer = engine_core.answer_gate(latest, qid, message, by=f"host:{origin_channel or 'chat'}")
+        channel = origin_channel or "chat"
+        life = _read_lifecycle(latest)
+        # Only this human turn can carry a literal reply through the original host route.
+        # A label supplied to gate-answer is not a re-entry, nor is it proof of display.
+        turn = None
+        by = f"host:{channel}"
+        if (latest_index["gate"].get("kind") == "input"
+                and life.get("engine_run") is True and life.get("channel") == channel
+                and life.get("session_id") == session_id and life.get("user_id") == _uid(user_id).get("user_id")
+                and life.get("trace_id") == latest_index["trace_id"]):
+            turn = (latest, qid, message, by, (session_id, life["trace_id"]))
+        token = engine_core._input_turn.set(turn)
+        try:
+            answer = engine_core.answer_gate(latest, qid, message, by=by)
+        finally:
+            engine_core._input_turn.reset(token)
         status = answer.get("status")
         entry_mode = gate_reply.entry_mode(answer)
         engine_core.set_host_fields(latest, last_turn_at=now_iso(), origin_channel=origin_channel or None,
                                     requested_model=requested_model, host_fences=fences, host_tools=tools, entry_mode=entry_mode, gate_answer_status=status)
-        _write_lifecycle(latest, last_turn_at=now_iso(), entry_mode=entry_mode, gate_answer=answer, **_uid(user_id))
+        # Never reassign the owner to a caller that did not answer this input.
+        owner = {} if latest_index["gate"].get("kind") == "input" else _uid(user_id)
+        _write_lifecycle(latest, last_turn_at=now_iso(), entry_mode=entry_mode, gate_answer=answer, **owner)
         return _ctx(latest, engine_core_index(latest), entry_mode, requested_model, {"gate_answer": gate_reply.context(answer, qid)})
     if latest_index and latest_index["run_state"] == "RUNNING" and origin_channel != "heartbeat":
         if _same_turn_rebootstrap(latest, latest_index, message):

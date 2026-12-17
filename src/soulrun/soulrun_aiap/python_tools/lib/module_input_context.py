@@ -73,6 +73,19 @@ def _filter(restriction, names):
     return set(stated) if mode == 'include' else names - set(stated)
 
 
+def valid_pair(caller, callee):
+    if type(caller) is not dict or not caller.get("include"):
+        return False
+    for side in (caller, callee):
+        if type(side) is not dict or set(side) not in ({"include"}, {"exclude"}):
+            return False
+        names, = side.values()
+        if (type(names) is not list or len(names) > 16 or not all(_name(k) for k in names)
+                or len(set(names)) != len(names)):
+            return False
+    return True
+
+
 class HostContext:
     """Validate an in-process host policy carrying pins and selectors, never values."""
 
@@ -161,25 +174,31 @@ def _current_binding(store, index, program, entry, frame, policy):
     return caller
 
 
+def _producer(index, program, caller, name):
+    """A later successful assignment supersedes all producers of this binding."""
+    from . import engine_core as ec
+    scope = (caller.get('parent'), caller.get('parent_visit'))
+    for occurrence in reversed(index["completed"]):
+        node, visit = occurrence["name"], occurrence["visit"]
+        state = index["nodes"].get(ec._node_key(node, visit)) or {}
+        if (state.get("parent"), state.get("parent_visit")) != scope or state.get("status") == "FAILED":
+            continue
+        entry = ec._catalog_entry(index, node)
+        if not entry or entry["kind"] not in ("business", "sub"):
+            continue
+        if ec._view_for(program, entry)["reserved"].get("output_mapping") == name:
+            if state.get("status") != "COMMITTED" or state.get("visit") != visit:
+                _reject("SOURCE", "The current assignment is not a committed output.")
+            return entry, visit, state.get("cache_sha256")
+    _reject("SOURCE", "No current accepted producer for this input.")
+
+
 def _read_source(store, index, program, caller, name, selector):
     from . import engine_core as ec
     node, visit, digest = (selector[key] for key in ('node', 'visit', 'sha256'))
-    scope = (caller.get('parent'), caller.get('parent_visit'))
-    assignments = []
-    for occurrence in index['completed']:
-        if occurrence['name'] != node:
-            continue
-        state = index['nodes'].get(ec._node_key(node, occurrence['visit'])) or {}
-        if (state.get('parent'), state.get('parent_visit')) == scope:
-            assignments.append((occurrence['visit'], state))
-    if not assignments or assignments[-1][0] != visit:
-        _reject('SOURCE', f'No current accepted producer occurrence for {name}.')
-    state = assignments[-1][1]
-    entry = ec._catalog_entry(index, node)
-    if (state.get('status') != 'COMMITTED' or state.get('visit') != visit or state.get('cache_sha256') != digest
-            or not entry or entry['kind'] not in ('business', 'sub')
-            or ec._view_for(program, entry)['reserved'].get('output_mapping') != name):
-        _reject('SOURCE', f'The accepted producer or authored output mapping differs for {name}.')
+    entry, latest, recorded = _producer(index, program, caller, name)
+    if (node, visit, digest) != (entry["name"], latest, recorded):
+        _reject('SOURCE', 'The selected input is not the current assignment.')
     path = ec._cache_path_for(store, index, entry, visit)
     try:
         if not _regular_path(path) or not path.resolve().is_relative_to(store.cache_dir) or path.stat().st_size > _MAX_CACHE_BYTES:
@@ -215,6 +234,72 @@ def _collect(store, index, program, caller, policy):
     return result, sha256_bytes(encoded)
 
 
+def accepted_mapping(store, index, program, caller, name):
+    """Resolve an explicit top-level binding by mapping name, not just producer name."""
+    if name not in index['context']:
+        _reject('SOURCE', 'The requested mapping has not been accepted.')
+    value = index['context'][name]
+    kind = next((k for k, types in _TYPES.items() if type(value) in types), None)
+    if not kind:
+        _reject('VALUE', 'Expected a JSON value.')
+    entry, visit, digest = _producer(index, program, caller, name)
+    selector = dict(node=entry['name'], visit=visit, sha256=digest, type=kind)
+    actual = _read_source(store, index, program, caller, name, selector)
+    if _canonical(actual) != _canonical(value):
+        _reject('SOURCE', 'The current mapping differs from its accepted output.')
+    return actual, selector
+
+
+def filtered_values(store, index, program, caller, view, *, entering):
+    """Pass only explicitly named, currently accepted outputs, never ambient context."""
+    policy = view["reserved"]["context_filter"]
+    module = view.get("module") or {}
+    if ("context_filter" in view["unsupported_reserved"] or not module.get("bound_call")
+            or module["doc"] != program.entry_file or view["task"] != "main" or caller.get("parent")):
+        _reject("SCOPE", "Expected a filtered top-level call with a local bound entry.")
+    target = program.entry.functions[module["entry_node"]]["context_filter"]
+    if not valid_pair(policy, target) or is_active():
+        _reject("CONFLICT", "Do not combine a filtered call with another input authority.")
+    names = [k for k in policy["include"] if k in index["context"]]
+    if entering:
+        names = [k for k in names if k in target.get("include", names) and k not in target.get("exclude", ())]
+    if not names:
+        _reject("FILTERED", "No explicit accepted input reaches this call.")
+    values, selectors = {}, {}
+    for name in names:
+        values[name], selectors[name] = accepted_mapping(store, index, program, caller, name)
+    raw = _canonical(values)
+    if len(raw) > _MAX_TOTAL_BYTES:
+        _reject("VALUE", "The explicit input projection exceeds its total size limit.")
+    return values, selectors, sha256_bytes(raw)
+
+
+def filtered_entry(store, index, program, entry, frame, view):
+    from . import engine_core as ec
+    binding = (frame or {}).get("call_binding")
+    if not binding or index["call_stack"] != [frame] or entry["kind"] != "sub":
+        _reject("SCOPE", "A filtered child requires its original bound call.")
+    parent = ec._catalog_entry(index, frame["parent"])
+    caller = index["nodes"][ec._node_key(frame["parent"], frame["parent_visit"])]
+    source = ec._view_for(program, parent) if parent else None
+    target = (source or {}).get("module") or {}
+    try:
+        opened = module_completion._verify_parent(store, index, binding)
+    except module_completion.CompletionError as exc:
+        raise HostInputError("HOST_MODULE_INPUTS_SCOPE", str(exc)) from exc
+    if (not source or "context_filter" not in source["reserved"] or opened["state"] != "OPEN"
+            or view["node"] != target.get("entry_node") or opened["entry_node"] != view["node"]
+            or any(frame.get(k) != target.get(k) for k in ("doc", "task", "ns"))
+            or target.get("bound_call") is None
+            or any(binding.get(k) != v for k, v in target["bound_call"].items())):
+        _reject("SCOPE", "Only the original open filtered entry may consume these inputs.")
+    values, producers, digest = filtered_values(store, index, program, caller, source, entering=True)
+    return values, dict(node=frame["parent"], visit=frame["parent_visit"], file=source["file"],
+                        task=source["task"], target=dict(doc=frame["doc"], task=frame["task"]),
+                        sha256=digest, producers=producers,
+                        rule="Filtered accepted output mappings for this call only; never use parent history.")
+
+
 def preflight(store, index, program, *, agent_ticket=None):
     """Prove the current or immediately opening child and all sources before native state writes."""
     from . import engine_core as ec, module_inputs, module_order, program_loader
@@ -244,6 +329,8 @@ def preflight(store, index, program, *, agent_ticket=None):
         frame = ec._frame_of(index, entry)
         caller = _current_binding(store, index, program, entry, frame, policy)
         view = ec._view_for(program, ec._catalog_entry(index, wanted['parent']))
+    if 'context_filter' in view['reserved']:
+        _reject('CONFLICT', 'An authored projection cannot be replaced by a host input policy.')
     if module_inputs.values(view) is not None:
         _reject('CONFLICT', 'Authored literals and host-selected objects cannot claim the same input authority.')
     _collect(store, index, program, caller, policy)

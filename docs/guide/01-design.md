@@ -75,7 +75,7 @@ The public executor contains no provider- or business-program-specific identity 
 truthful human-turn and capability assertions; these parameters are not an authentication mechanism.
 
 No-runtime-dependency means standard-library-only on a compatible interpreter, not compatibility with every
-Python ever shipped. See [current local scope](../../README.md#soulrun-103-local-qualification) and
+Python ever shipped. See [current local scope](../../README.md#soulrun-104-local-qualification) and
 [historical verification](../verification-1.0.0.md);
 configured CI and a matching version number do not qualify a different source or artifact.
 
@@ -301,19 +301,26 @@ model reads, so it must be accepted with real runs first; it exists behind `inli
 
 ## What a host must call
 
-Show guides and `ctx.doubt` locally. For a model reply, use `expand_refs` to replace reference lines with
-public text. Check that the intended menu expanded, then display it. Call `after_turn` only after successful
-display: it can recognize a menu by reference as well as by its text and mark it delivered.
-Passing `response_persisted=False` says the host did not store a transcript; it does not suppress delivery. The engine
-takes no answer to a question asked outside the model before that, nor to a gate inside a run before its menu was
-written for the main conversation (an engine stop's only when the main conversation is served it) or its delivery
-was recorded. A full host - one with its own conversations,
-a Stop button, restarts and reconnects, like SoulBot - also needs `soulrun_cache_dir` (wherever it used "the
-agent's engine folder" for runs), `program_root` (wherever it used it for the engine's tools), `stop`,
-`interrupted_runs` with either `open_restart_question` (the default: ask the human; SKIPPED for a run whose engine
-stop was cut off before its index write, which shows that stop on the next message) or `resume_prompt` (when the
-human's setting says re-enter), `open_question` and `mark_question_delivered` for a question it shows itself,
-`runner_recovery` (a broken connection to the model), and `engine(name)` for the modules it already calls by name.
+A host has three separate responsibilities. None can be inferred from a model saying a task is complete.
+
+1. **Decide who receives the turn.** Display local help and `ctx.doubt` without a model call. For a model turn,
+   check access to every referenced run before using `expand_refs`. A run path selects the containing cache;
+   a different run can be named in the reference. Keep separate cache roots for mutually untrusted users.
+2. **Display, then record.** Resolve the current references and display the complete reply. If a block cannot be
+   resolved or the display fails, stop. Otherwise call `after_turn` once, after saving the transcript if applicable.
+   A host that stores no transcript passes `response_persisted=False`. This changes storage accounting, not
+   delivery. The host can report a menu by reference, so a callback made before display can give a false receipt.
+3. **Bind the next answer.** A typed reply belongs to the displayed question and its pending step. Do not
+   advance the step when asking it or use the reply as consent for a later action. A successful CLI invocation
+   can report a rejected answer. Recover missing delivery by showing the current menu and waiting for a fresh
+   reply, not by replaying the old one. See the [terminal example](../../examples/README.md).
+
+A host with Stop and restart support also needs `stop`, `interrupted_runs` and the appropriate recovery path:
+`open_restart_question` by default, or `resume_prompt` when the user has enabled recovery. Check the run's
+ownership before acting. Use `open_question` and `mark_question_delivered` for a recovery question the host
+displays itself, and `runner_recovery` for a broken model connection. Resolve data with `soulrun_cache_dir`
+and tools with `program_root`. See [host APIs](../../README.md#for-hosts) for the individual calls.
+
 A host whose model can start sub-agents (a run in node mode hands its nodes to them) also reports what it sees of
 them - each start and return, the SDK's task events, a failed resume, the tool calls a sub-agent makes - through the
 sub-agent doors (`observe_agent_start`, `observe_agent_return` and the rest). These reports bind diagnostic facts;
@@ -373,8 +380,10 @@ paths in the engine's own test data passing Windows' default path limit as a cop
 engine comes in without its tests.) `--restore` unpacks it beside the bundle and checks every file against the
 manifest kept with it before swapping, so a damaged, changed or unsafe archive changes nothing.
 
-A run records the engine version it started with, so changed files under an unchanged version are refused unless
-`--same-version` says it is meant. The new engine is copied beside the bundled one and swapped in whole, so a copy
+The upgrade tool refuses changed engine files under the same version unless a maintainer explicitly uses
+`--same-version`. That option concerns the import only. It does not let a changed engine resume or end
+a run created by another build. Keep the complete original environment for unfinished runs.
+The new engine is copied beside the bundled one and swapped in whole, so a copy
 that fails half way leaves the bundled engine as it was. A renamed function or parameter in the engine would
 otherwise show only when the path that calls it runs - or, where SoulRun falls back, never - so the tool reads the
 new engine for every function, constant and parameter SoulRun calls (the same check `soulrun --doctor` makes) and

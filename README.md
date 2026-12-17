@@ -10,7 +10,11 @@
 
 [Quick Start](#quick-start) · [Python API](#usage) · [CLI](#command-line) · [Hosts](#for-hosts) ·
 [Resume a Run](#continuing-a-run) · [Privacy](#privacy-and-local-files) · [Known Limits](#known-limits) ·
-[Current Verification](#soulrun-103-local-qualification) · [Documentation Map](docs/README.md)
+[Current Verification](#soulrun-104-local-qualification) · [Documentation Map](docs/README.md)
+
+> **SoulRun 1.0.4 · 2026-12-16** · SDK 1.0.4 with engine 1.0.4
+>
+> [Install](#install) · [What's new](CHANGELOG.md#104---released-2026-12-16) · [GitHub v1.0.4](https://github.com/AIXP-Labs/SoulRun/releases/tag/v1.0.4) · [PyPI 1.0.4](https://pypi.org/project/soulrun/1.0.4/)
 
 ## What is SoulRun?
 
@@ -21,8 +25,9 @@ After an interruption, the host can resume from recorded work once the engine ve
 **SoulRun handles execution.** The host manages conversations, tool permissions and what the user sees.
 A connection layer such as [SoulACP](https://soulacp.dev) links the host to a model. SoulRun itself makes no model calls.
 
-To check the installation without a model or program, run `python -m soulrun` for local help.
-The following sketch shows how a host handles a request once a matching program is available:
+- **Trying it out?** [Install SoulRun](#install) and run `python -m soulrun` for local help. No model or program needed.
+- **Using a terminal?** The [CLI](#command-line) prepares a turn or runs an engine command. A host supplies the model and tools for the full workflow.
+- **Integrating an app?** First decide who receives the turn. This host sketch assumes a matching program is available:
 
 ```python
 import soulrun
@@ -31,7 +36,7 @@ message = "Prepare this week's report"
 ctx = soulrun(user_message=message, session_id="conversation-1", host_tools={"agent": False})
 if ctx.doubt or ctx.kind == "guide":         # a human question or local help, never a model turn
     show_to_the_human(ctx.text)
-else:
+elif ctx.kind in ("program", "text_only") and ctx.cache_dir is not None:
     reply = send_to_your_model(ctx.system_prompt, ctx.text + "\n\n" + message)
 ```
 
@@ -51,6 +56,23 @@ Each host must provide the tools, permissions and human interaction required by 
 - **Host integration.** `soulrun.host` supports delivery, interruption and sub-agent reporting. Different conversations can run concurrently; queue turns within a conversation.
 - **Standard library only.** The SDK and engine require Python 3.11+ and no third-party runtime packages. Check installed resources with `soulrun --verify-engine` and the agent environment with `soulrun --doctor`.
 
+<a id="what-changes-in-104"></a>
+
+### What's new in 1.0.4?
+
+- **Decisions stay separate.** “Do not save” does not authorize a write. “Skip export” can still let the
+  program finish. When one node asks several questions, each answer stays with its own question after recovery.
+  Clarifying a request or changing agents never counts as approval.
+- **Typed replies.** Show the pending question and record delivery before submitting text. A successful
+  command alone does not mean the answer was accepted. Menu numbers still select actions; use the host's
+  native text input for literal digits or an explicit empty string.
+- **Inputs and evidence.** Supported inline AISP subgraphs can narrow inputs with `context_filter`.
+  A verified assertion failure can take the declared error route before confirmation; it cannot grant consent.
+  In Markdown tables, a percentage or decimal in the next cell is no longer mistaken for a claim count.
+  Keep a verified claim's ID and label in the same cell. For files, verify the actual write and readback, not just the final message.
+- **Privacy.** The SDK also attempts to clean up temporary answer files when preparing a command fails.
+  Some errors reveal less input, but [logs and run files](#privacy-and-local-files) can still contain private data.
+
 ### Axiom 0 in SoulRun
 
 [Human Sovereignty and Wellbeing](https://hsaw.dev) means the host must present a decision to the human and
@@ -61,7 +83,7 @@ return the actual answer. SoulRun enforces the following rules:
 | **Ask before starting** | If the named program is missing, the requested run does not match, or an unfinished run conflicts with the request or engine build, a human turn gets `ctx.doubt` instead of a new run. Naming both an AIAP and an AISP without a message also requires clarification. |
 | **Never invent the user's words** | With no words and one program named, the program is run with an empty message; a program that needs words asks the human through the engine's HSAW doubt gate. SoulRun never writes a request on the human's behalf. |
 | **Never choose for the human** | A designated program is used as designated and never silently replaced; which candidate fits the words is judged by the engine, and an unclear case goes to the human. |
-| **Never answer for the human** | A gate or a doubt is shown to the human as written; the human's reply comes back as an ordinary message. Nothing in SoulRun answers a question, and while a run waits at a gate for the human's answer, a turn marked as not the human's (`human_turn=False`) is refused (`HUMAN_REPLY_REQUIRED`). |
+| **Never answer for the human** | Show the question as written. For `ctx.doubt`, follow the action on the option the human picked. At a gate inside a run, return the human's actual answer as a message. A machine turn (`human_turn=False`) cannot answer that gate (`HUMAN_REPLY_REQUIRED`). |
 | **No silent directory fallback** | An unusable explicit cache location fails instead of silently selecting another. Engine settings have their own defaults; review `--doctor` warnings. |
 | **Keep run data local** | SoulRun itself opens no network connection. The host and program tools can send data. Protect the run folder and check the original message file after use. See [Privacy](#privacy-and-local-files). |
 | **Record decisions** | Run metadata identifies the folders selected and how they were chosen. `soulrun --doctor` reports local prerequisites and warnings. |
@@ -84,20 +106,19 @@ until the human answers, and a human Stop ends the turn.
 
 ### Install
 
-For a published release, install from PyPI:
+Install from PyPI with the Python interpreter your host uses. For a fresh environment:
 
 ```bash
 python -m pip install soulrun
 ```
 
-This installs a compatible published release, not necessarily the SDK version documented here (`1.0.3`, engine
-`1.0.3`). To pin a verified release, replace the placeholder in `python -m pip install "soulrun==<version>"`.
-For a release from GitHub, use its verified tag or full commit, not the moving `main` branch (development source).
-For a local candidate, use its SHA-verified wheel or approved checkout, not the package index.
-See [installation options](INSTALL.md#十一安装方式速查) and [local qualification](#soulrun-103-local-qualification).
+To install this exact release, use `python -m pip install "soulrun==1.0.4"` instead.
+The corresponding GitHub tag is `v1.0.4`. Use that tag or a verified full commit for source installs;
+`main` is development source. See [installation options](INSTALL.md#十一安装方式速查).
 
-Use the interpreter your host will run. An existing installation can already satisfy pip, so use a
-fresh environment when comparing builds.
+**Upgrading with unfinished runs?** Keep the original environment and cache root. A different build cannot
+[resume or cancel](#continuing-a-run) those runs, even if the version numbers match. Install the new release
+in a separate environment. Check which build your host actually loads:
 
 ```bash
 python -m soulrun --version        # SDK and bundled engine versions
@@ -113,18 +134,23 @@ To work on SoulRun itself and run its tests, install a checkout of this reposito
 
 ### First Call
 
-SoulRun includes the engine, not a catalog of programs. Put a trusted AIAP package under `aiap/` or an
-AISP skill under `aisp/` in your agent folder. Run the following from that folder. Use a private UTF-8
-file named `msg.txt` containing a request for the installed program.
+SoulRun includes an engine, not a program catalog. In your agent folder, install a trusted program under
+`aiap/<name>_aiap/` or `aisp/<name>_aisp/`. Put a request for it in a private UTF-8 file named `msg.txt`
+in that folder, **outside the new cache root**. Run these commands from the agent folder.
 
 ```bash
 python -m soulrun --doctor
-python -m soulrun --user-message-file msg.txt --keep-message-file --host-tool agent=false
 ```
 
-Continue only if the checks pass and you have reviewed any warnings. The second command prepares
-one local turn. It may print a question for the human instead of instructions. It does not contact
-a model or run the whole program. `--keep-message-file` keeps the original; the run can also contain it.
+Review warnings and resolve failed checks before preparing a turn. This example assumes a host without sub-agents:
+
+```bash
+python -m soulrun --session-id conversation-1 --user-message-file msg.txt --keep-message-file --host-tool agent=false
+```
+
+The result can be a question for the person or instructions for the model. This command neither contacts
+a model nor completes the workflow. `--keep-message-file` leaves the input in place; the run may also contain it.
+For typed answers, integrate [menu delivery](#what-the-human-sees) first.
 
 **Python alternative:** pass the user's text as `message`. The host supplies the display, storage and
 model functions. Use one stable `session_id` per conversation.
@@ -152,13 +178,12 @@ The example assumes a host that cannot manage sub-agents. `host_tools={"agent": 
 capability; it does not disable the model CLI's own tools. A node can run inline only where allowed.
 A native AISP entry that requires an agent can fail with `AISP_AGENT_CAPABILITY_UNAVAILABLE`.
 
-Wait for successful display before calling `host.after_turn`. If display fails, do not mark the menu
-delivered. If display succeeds but the host saves no transcript, pass `response_persisted=False`;
-this describes storage, not delivery. See the [runnable examples](examples/README.md).
+The display and storage functions must signal failure, not silently return success. Never call `host.after_turn`
+after an incomplete display. If the host displays the reply but keeps no transcript, omit `store_reply` and pass
+`response_persisted=False`. This flag describes storage, not delivery. See the [runnable examples](examples/README.md).
 
-This is a single-trust-domain sketch; `store_reply` is also a host-provided placeholder. `session_id` is
-not authentication, and `host.expand_refs` reads
-from the selected cache root; it is not a session access check. A host serving mutually untrusted users must
+This example assumes one trust domain. `session_id` is not authentication. `host.expand_refs` reads from
+the selected cache root; it is not a session access check. A host serving mutually untrusted users must
 assign a separate cache root per trust domain and enforce authorization before reading, expanding or
 serving references. See the [security baseline](SECURITY.md#deployment-baseline).
 
@@ -195,6 +220,13 @@ SoulRun prepares the turn
 | the runs | `soulrun_cache_dir`, normally `.soulrun_cache` inside the agent folder. Use a dedicated directory. The first-use check rejects unrelated files; an engine program is never allowed there. Deleting it deletes unfinished runs too. |
 | your programs | `aiap_dir`, `aisp_dir` (by default `aiap/` and `aisp/` in the agent folder) |
 
+### Managed cache roots
+
+For several engine builds, set `SOULRUN_MANAGED_CACHE_PARENT` to an existing absolute directory outside old cache
+trees. The installed engine must verify; the cache root is its digest directory underneath that parent.
+Do not point an explicit cache setting at a different root. This separates builds, not users or host processes.
+The host still controls filesystem permissions. Keep existing runs with their original build and cache root.
+
 ### Windows run-folder permissions
 
 The restricted-token default-folder problem is **not fixed** in this patch: SoulRun retains `mode=0o700`, with no
@@ -221,9 +253,9 @@ and ignore rules before using real data. A `.gitignore` is not access control.
 | Path | Whose | What |
 |---|---|---|
 | `.gitignore` | SoulRun's | `*`, to reduce accidental inclusion of run data: SoulRun attempts to write it when creating or first taking an empty folder that has none. The write is best effort; verify it exists. After that the owner decides. It does not untrack files, prevent forced inclusion, encrypt data or restrict access |
-| `.execution_cache/<N>/` | the engine's | one folder per run. The engine keeps the latest 100 runs (`CACHE_NUM`) and removes older ones that are finished; a run that is still going or waiting for the human is never removed. Every call reads each kept run: measured on an earlier build (not re-measured for this one), a call took about 50 ms with a few runs and about 0.2 s with 100. It also takes longer as the index of the conversation's latest run grows, which SoulRun and the engine read and check on every call (on that earlier build, 77 ms a read for a 1.9 MB index, a long node program's; SoulRun reads it twice before the engine prepares the turn - once while finding the conversation's latest run, once more for its checks - and once after) |
+| `.execution_cache/<N>/` | Engine | One directory per run. The engine keeps the latest 100 runs (`CACHE_NUM`) and removes only older, finished runs. Active and waiting runs stay. More runs or larger indexes can slow down reads and verification. |
 | `.soulrun/runs/<N>.json` | SoulRun's | which folders the run was created with, and whether each came from an argument, an environment variable or the default; the SoulRun version, engine version and engine digest that created it, and its candidates. Later, whether the run was given the slim form and any problem the slim form had |
-| `.soulrun/turns/<N>.json` | SoulRun's | the run's latest turn: `turn_id` (the engine's, which is the run's number - `ctx.turn_id` too - the same on every turn of the run), `host_turn_id` (the host's), `turn` (1, 2, ... within the run), and the run's `trace_id`. The engine numbers a new run one past the highest it keeps, so a number comes back once the latest runs are removed or cleared: a run whose `trace_id` is not the one kept here counts from 1 again. When the engine hands the same run back for the same message within two minutes (a rebootstrap), it is the same turn, keeping its number, only with the same `host_turn_id`; otherwise - another `host_turn_id`, or none to tell by - it is the next turn |
+| `.soulrun/turns/<N>.json` | SoulRun | Latest turn. `turn_id` (`ctx.turn_id`) is the run number, not the turn counter `turn`. Run numbers can be reused; a different `trace_id` restarts the counter at 1. Rebootstrapping the same message in the same run within two minutes keeps the turn number only with a matching, supplied `host_turn_id`. |
 | `.soulrun/delivered/<N>.json` | SoulRun's | in a slim turn, which parts of the engine program the turn has been given, with the turn's `turn_id`, `host_turn_id` and `turn`; a new turn starts it again ([Program Forms](#program-forms)) |
 | `.soulrun/entries/<N>.txt` | SoulRun's | the full text of a turn, when a command line printed it |
 | `.soulrun/undelivered/<N>.jsonl` | SoulRun's | one line for each engine reply SoulRun's command line could not print (the reader closed the pipe); the engine kept the reply in the run |
@@ -238,12 +270,15 @@ writes nothing inside a run's own folder; it drops its notes once the engine has
 
 ### From Python
 
+This is a reference, not a script. For a host integration, start with [First Call](#first-call).
+Run engine commands only after obtaining the current run's `ctx.cache_dir`.
+
 ```python
 import soulrun
 
 ctx = soulrun(user_message="...")            # the package itself is callable; soulrun.run is the same function
 ctx.kind          # "program" | "text_only" | "guide"
-ctx.text          # give this to the model (for a doubt: show it to the human)
+ctx.text          # show help and pre-run questions to the person; send model turns to the model
 ctx.system_prompt # the opening instruction that goes with this turn: put it where your own was
 ctx.cache_dir     # the run this turn belongs to
 ctx.session_id    # the conversation, as given or as SoulRun chose it
@@ -255,7 +290,7 @@ ctx.doubt         # set when SoulRun asks the human before handing this turn to 
 ctx.data          # the engine's own answer, unchanged
 
 soulrun()                                    # the guide; nothing is created
-soulrun(aiap="daily_report")                 # no words, one program named: that program is run
+soulrun(aiap="daily_report")                 # prepare a turn for the named program with an empty message
 soulrun(cmd="next-node", cache_dir=ctx.cache_dir)   # run one engine command
 ```
 
@@ -274,18 +309,23 @@ from), `program` (the program text when the turn hands one over) and `as_dict()`
 
 ### What the Human Sees
 
-The engine has the model write every public block - a gate's menu, a node's block, the final answer - as one
-reference line, `⟦engine:<run>/<file>⟧`, never as text. Before a reply is shown, the host puts the blocks in:
-`host.expand_refs(reply, cache_dir=ctx.cache_dir)`. After every turn, a `text_only` one too, it calls
-`host.after_turn(ctx.cache_dir, reply)`: besides recording what was said, it marks a question's menu as delivered
-when the reply carries it - the engine takes no answer to a question asked after a Stop, a restart, a broken
-connection or an execution fault before that. Inside a run, a gate takes no answer before it has been shown either:
-before its menu is written - for an engine stop only when the main conversation is served it, not when a sub-agent
-meets it or the engine asks it while taking an answer; for a business gate a sub-agent pauses at, when the main
-conversation's next step serves it - which, in any host, the main conversation calls before it presents that gate -
-or its delivery is recorded. Recording that sub-agent's return (`host.observe_agent_return`) does not write its menu
-or mark it shown. A message that comes earlier is not taken; the main conversation's next step shows the
-gate, and the human answers then.
+**Preparing a menu, displaying it and recording delivery are separate steps.**
+
+1. **Fetch the current question.** When a sub-agent pauses at a business gate, the main conversation calls
+   `next-node` once to get the menu. Recording a return with `host.observe_agent_return` does not write its menu
+   or prove the person saw it.
+2. **Expand and display.** Call `host.expand_refs(reply, cache_dir=ctx.cache_dir)` to replace
+   `⟦engine:<run>/<file>⟧` with the menu, node output or final answer. Stop before recording delivery if a
+   reference remains unresolved or the display is incomplete.
+3. **Record the turn.** For every fully displayed model reply, including `text_only`, handle storage as in
+   [First Call](#first-call), then call `host.after_turn(ctx.cache_dir, reply)`. The example passes the original
+   reply. Local help and pre-run questions are not model replies.
+4. **Wait for the person's answer.** Do not replay a message sent before the person saw the current menu.
+   Free-text questions require a delivery receipt; see [Command Line](#command-line).
+
+If the host itself presents a recovery question after a Stop, restart, disconnect or execution fault, read it
+with `host.open_question`. Call `host.mark_question_delivered` with that `question_id` only after full display.
+This is not a general-purpose delivery API for business gates.
 
 ### Continuing a Run
 
@@ -301,6 +341,11 @@ The engine checks whether the reply belongs to the pending question. A supplied 
 the latest unfinished run in that conversation. Queue new messages until the previous turn finishes;
 an early message can be treated as an interruption.
 
+**Was the answer accepted?** If `(ctx.data.get("gate_answer") or {}).get("status")` is `"REJECTED"`,
+the engine did not accept it. Do not treat `entry_mode` of `resume` as approval or automatically resubmit.
+Check the current question, options and delivery record. This check uses the Python context;
+CLI `--json` does not expose all of `ctx.data`.
+
 **After an upgrade:** if you see `ENGINE_BUILD_MISMATCH`, preserve the old run. To resume or end it,
 use its original SDK, engine build, cache root and session. If that environment is unavailable, start
 new work in a separate conversation. See [upgrade rules](CHANGELOG.md#102---released-2026-12-12).
@@ -310,15 +355,15 @@ outcome, verify what happened before retrying it. Resuming a run does not author
 
 ### No Words
 
-With no program named (or only the big folders), the call hands back the guide. With one program named
-(`aiap=` or `aisp=`), that program is run: some programs need no words, and one that does asks the human for
-them — the engine's rule; SoulRun never makes words up. With both an AIAP program and an AISP skill named,
-nothing says which one to run, so the human is asked first, in both Chinese and English, since there are no
-words to tell the language by.
+| Call without a message | Result |
+|---|---|
+| No program selected, or only program directories supplied | Local guide; no new run. |
+| Only `aiap=` or only `aisp=` | Prepare that program with an empty message. If it needs input, the engine asks the person instead of inventing a request. |
+| Both selected | Ask which to use in English and Chinese, since there is no message to indicate a language. |
 
-A named program does not start while the conversation still has an unfinished run that was not created for it
-(the engine continues one run per conversation): the human is asked first (`DESIGNATED_RUN_UNFINISHED`) - continue
-that run, run the program in another conversation, or cancel. The same holds with words.
+Only one run can continue in a conversation. If its unfinished run was not created for the selected program,
+the person must choose (`DESIGNATED_RUN_UNFINISHED`): continue that run, use a different conversation for
+the program or cancel. The same rule applies with a message.
 
 ### Arguments
 
@@ -326,12 +371,13 @@ All are optional.
 
 | Argument | Not given | Meaning |
 |---|---|---|
+| `user_message` | no message | The user’s decoded text. Whitespace alone is not a message. Do not combine with `cmd`. |
 | `session_id` | one conversation per agent folder (`ctx.session_id` says which) | which conversation the message belongs to; a host with conversations should always pass it |
 | `cache_dir` | the engine finds the conversation's run | which run the message is for; it must be that conversation's unfinished run |
 | `aiap_dir`, `aisp_dir` | `aiap` and `aisp` under `agent_dir` | folders holding many programs |
 | `aiap`, `aisp` | none designated | one designated program: a folder path, its entry file, or a name looked up in the folder above |
 | `agent_dir` | `SOULRUN_AGENT_DIR`, else the current folder | the agent folder: the folder that holds your programs in its `aiap/` and `aisp/` (SoulBot's word: each of its agents has one) |
-| `soulrun_cache_dir` | `SOULRUN_CACHE_DIR`, else `<agent_dir>/.soulrun_cache`, outside managed mode | the folder the runs are kept in. It must be new, empty or already SoulRun's. Not to be confused with `cache_dir`, one run inside it. A relative path is read from the current folder, not the agent folder. See [managed cache roots](#soulrun-103-local-qualification). |
+| `soulrun_cache_dir` | `SOULRUN_CACHE_DIR`, else `<agent_dir>/.soulrun_cache`, outside managed mode | the folder the runs are kept in. It must be new, empty or already SoulRun's. Not to be confused with `cache_dir`, one run inside it. A relative path is read from the current folder, not the agent folder. See [managed cache roots](#managed-cache-roots). |
 | `user_id`, `channel`, `model`, `host_fences`, `host_tools`, `human_turn`, `host_turn_id`, `origin_type` | the engine's defaults | what a host knows about the turn. `host_tools` not given means the host *can* start sub-agents: a host that cannot says `{"agent": False}` |
 | `slim_program` | on | the slim form, see [Program Forms](#program-forms); `False` (`SOULRUN_SLIM_PROGRAM=false`, `--no-slim-program`) gives the entry-path form, SoulBot's text |
 | `inline_program` | off | experimental second-stage form, see [Program Forms](#program-forms); it turns the slim form off, and cannot be combined with `slim_program=True`. Both switches take `True`, `False` or nothing; their environment variables 1/true/yes/on or 0/false/no/off (an empty one counts as not set) - anything else is `SWITCH_INVALID` |
@@ -383,10 +429,10 @@ soulrun                                              # the guide
 soulrun --user-message-file msg.txt                  # prints what the model should be given; tries to move msg.txt
 soulrun --user-message-file msg.txt --keep-message-file   # the same, msg.txt staying where it is
 soulrun --user-message-stdin --json < msg.txt        # one JSON object instead
-soulrun --aiap <name>                                # no words, one program named: that program is run
-soulrun --cmd next-node --cache-dir <dir>            # every argument but "--cmd NAME" goes to the engine tool
+soulrun --aiap <name>                                # prepare a turn for the named program with an empty message
+soulrun --cmd next-node --cache-dir <dir>            # --json controls error output; only next-node also receives it
 soulrun --program --cache-dir <dir> [--node N | --field F]   # the business program the run is bound to, as JSON
-soulrun --report <link> --cache-dir <dir>            # the complete execution report behind an engine-report: link
+soulrun --report <link> --cache-dir <dir>            # read one page from an engine-report: link
 soulrun --engine-node <name> [--cache-dir <dir>]     # a part of the slim engine program, on request
 soulrun --expand <reference> --cache-dir <dir>       # the text of a public block, as a host shows it
 soulrun --user-message-file msg.txt --no-slim-program   # the entry-path form (SoulBot's text)
@@ -424,20 +470,39 @@ the CLI temporarily moves it aside before retrying. `--keep-message-file` disabl
 the same layout can then fail with `SOULRUN_CACHE_DIR_NOT_EMPTY`. Use a private temporary directory;
 after an interruption, check it as well as the source and the run.
 
-A turn printed on the command line has no host program between SoulRun and the model to show the human the
-blocks the engine names by reference lines (plans, nodes' blocks with their messages, gates, the final answer,
-the evidence): the model is the host. The text says so (`[SOULRUN SCREEN]`), and after each engine reply the
-command line prints the text of the blocks it names under `[SOULRUN FOR THE HUMAN]`, once per turn, for the model
-to print on the screen. Blocks that would pass the print cap follow a later reply with room (a gate's and the final
-answer's replies are short); `soulrun --expand` prints one on request. `--json` and the Python call are for host
-programs, which show the blocks themselves (SoulBot does), and get none of this.
+**Reading long output**
 
-Exit codes: `0` success (a guide, a run and a question for the human are all successes), `2` wrong usage, `1` any
-other error (a failed `--verify-engine` or `--doctor` check, an unusable engine, an engine error); with `--json` an
-error SoulRun raises is one JSON object on standard error, and `--verify-engine` and `--doctor` print their report,
-failed checks included, as JSON on standard output. With `--cmd`, once the engine tool runs, the exit code is the tool's
-own, or `74` when its reply could not be printed ([The Engine](#the-engine)); what SoulRun refuses before that (a
-missing or unknown command name, a user message given with `--cmd`) is wrong usage, `2`.
+- In plain CLI mode, `[SOULRUN SCREEN]` asks the model to relay text to the person.
+  `[SOULRUN FOR THE HUMAN]` follows engine replies with each referenced block once per turn, deferring
+  blocks beyond the print cap. This does not guarantee display. With `--json` or Python, the host handles display.
+- **Public blocks:** use `--expand` on a reference. If the output ends with `[more: …]`, follow its
+  `--offset` instruction with the same reference. The hint is not part of the block. This command does not take `--limit`.
+- **Execution reports:** `--report` returns JSON. Check for `status` of `OK` on every page. Starting at offset 0,
+  concatenate `text` in order and pass each non-null `next_offset` as the next `--offset`. Stop at `null`.
+  `complete` means **the entire report fits in this response**, not that this is the last page.
+  Never present a partial result as complete after a failed read.
+
+**Free-text input requires a delivery receipt.** Printing a menu for the model does not prove that the host
+showed the current question to the person. If `[REPLY REJECTED]` and `HUMAN_REPLY_BINDING_INVALID` report
+a missing delivery receipt, the input was not accepted. Neither `entry_mode: resume` nor exit code 0 means
+the answer took effect. Do not resubmit it automatically. Use a host that shows the current menu and calls
+`host.after_turn` after successful display, then let the person answer. Without this integration, a plain
+terminal leaves the input question pending.
+For a host-owned preview and a versioned question, see [the terminal example](examples/README.md).
+Its `minimal_host.show_bound_menu` helper is example code, not an SDK entry point. A reply in the same
+session cannot substitute for delivery.
+
+**Reading command results**
+
+| Exit code | Meaning |
+|---|---|
+| `0` | A normal call succeeded. Help, a pending question and a run context are all successes, not proof of completion. |
+| `2` | Usage error, including an invalid `--cmd` combination rejected before the tool ran. |
+| `1` | Other errors, such as an unavailable engine or failed `--verify-engine` or `--doctor` checks. |
+| After a `--cmd` tool runs | The tool's own exit code, or `74` if the reply could not be printed. Check the recorded result before retrying. See [The Engine](#the-engine). |
+
+With `--json`, SoulRun writes its own errors to standard error. Reports from `--verify-engine` and `--doctor`
+go to standard output even when checks fail.
 
 ---
 
@@ -751,12 +816,56 @@ No test calls a model. Where a model would act, the test sends the engine what a
 
 ### Verified Test Baseline
 
-#### SoulRun 1.0.3 Local Qualification
+#### SoulRun 1.0.4 Local Qualification
 
-SDK `1.0.3` and canonical engine `1.0.3` are paired in this build. The [Windows venv Map fix](CHANGELOG.md#103---released-2026-12-12)
-changes the engine digest even though the engine version did not change. Keep unfinished runs on the original build.
+The results below cover specific builds of SDK `1.0.4` with engine `1.0.4`.
+Compare `installed_digest_now` from `python -m soulrun --engine-info` with the digest below.
 
-Current installed engine resources: 123. Digest: `d340f8d0e81941e5315430e29a549c341919dd5f1f11be2e37d8700341b5b84f`.
+Current installed engine resources: 123. Digest: `75bb70e7318d9be835f54d44c724ae0f134ea113cdd262b23fea482489388905`.
+
+**1.0.4 checks recorded through 2026-12-16, before this README revision** (same engine digest, not verification of the revised documents,
+rebuilt artifacts or final release commit):
+
+| Scope | Passed | Failed | Skipped |
+|---|---:|---:|---:|
+| Shared engine on Windows, cumulative by test ID | 8,668 | 0 | 9 |
+| Local Windows, Python 3.12.11, SDK source | 2,311 | 0 | 2 |
+| Local Windows, Python 3.12.11, installed wheel | 2,308 | 0 | 5 |
+| Preview CI, Windows, per job | 2,307 | 0 | 6 |
+| Preview CI, Ubuntu, per job | 2,271 | 0 | 42 |
+
+- **Engine.** The earlier suite and focused checks after moving the test root are combined, not one full run.
+  Eight link tests and one POSIX test remain unverified on Windows. The 45 external checks are separate.
+- **Local SDK.** Each run covered 2,313 test IDs. Both skipped POSIX permissions and a host template comparison.
+  The wheel also skipped one source-copy test and two checks requiring a neighboring host checkout.
+- **Preview CI.** All 12 jobs passed: source on Python 3.11–3.15 and packaging with installation on 3.12 on each OS.
+  Each job skipped three host comparisons and one test needing a built package or a source copy. Windows also
+  skipped a long temporary path case and POSIX permissions; Ubuntu skipped 38 Windows-only checks.
+  Repeated IDs across environments and the dedicated Map checks are not additional coverage.
+
+Release checks are separate: **hosted CI for the exact release commit** and
+[TestPyPI artifact verification](INSTALL.md#八testpypi-验证) are both required.
+These results do not qualify Python 3.16, macOS, E4 integration or a production host.
+
+<details>
+<summary>Historical checks: earlier 1.0.4 builds and versions 1.0.3 through 1.0.0</summary>
+
+**Earlier local results (engine `ca891a3c312b…`).** These runs predate the input and confirmation fixes and do not qualify the current build.
+Counts are passed / skipped per run. No failures or errors were recorded in these groups.
+
+| Scope | Windows | Ubuntu under WSL |
+| --- | --- | --- |
+| Shared engine, Python 3.12 | 8,665 / 9 | 8,658 / 16 |
+| Package, source on Python 3.11–3.15 and installed wheel on 3.12 | 2,212 / 23 | 2,175 / 60 |
+
+All 12 local package jobs passed. Skips vary by platform and installation mode. They include 18 local-only
+integration cases absent from the public suite and three checks requiring a neighboring SoulBot checkout.
+These results do not qualify the final public files, hosted CI, TestPyPI, Python 3.16, macOS or production.
+
+#### Earlier checks: SoulRun 1.0.3
+
+The following results cover SDK 1.0.3 and its earlier engine (`d340f8d0e819…`), including the
+[Windows venv Map fix](CHANGELOG.md#103---released-2026-12-12). They do not qualify 1.0.4.
 
 **Local checks, 2026-12-12.** Two snapshots used this engine. Counts are per run, not totals.
 The second snapshot rebuilt the packages after a README edit. Neither covers later documentation edits.
@@ -793,16 +902,6 @@ attribute them to a later checkout, wheel or deployment.
 | 153: documentation and CLI/SDK | 216 passed per platform on Windows and Ubuntu, no failures or skips. Both platforms rebuilt and cold-installed the artifacts. |
 | 154: repository privacy and package checks | 183 passed per platform on Windows and Ubuntu, no failures or skips. Both platforms rebuilt and cold-installed the artifacts. These results apply to that input and do not identify later artifact hashes. |
 | Not established here | Hosted CI for the exact release commit, TestPyPI verification, production SoulBot qualification, or macOS. E4 integration is outside this qualification. |
-
-Publication still requires the [TestPyPI artifact verification](INSTALL.md#八testpypi-验证) in the release checklist.
-
-For several engine builds, set `SOULRUN_MANAGED_CACHE_PARENT` to an existing absolute directory outside old cache
-trees. The installed engine must verify; the cache root is its digest directory underneath that parent.
-Do not point an explicit cache setting at a different root. This separates builds, not users or host processes.
-The host still controls filesystem permissions. Keep existing runs with their original build and cache root.
-
-<details>
-<summary>Older verification records (1.0.1 and 1.0.0)</summary>
 
 #### SoulRun 1.0.1 Local Qualification
 
@@ -849,7 +948,7 @@ row below had zero failures/errors; skipped cases remain skipped, not counted as
 - **Publication:** the configured 12 hosted-CI jobs still need a result for the exact 1.0.1 release commit.
   No TestPyPI/PyPI publication is proved here. Earlier artifacts and installed packages do not contain
   this new prose; final release inputs require fresh artifact checks. No repeated full matrix or model
-  run is implied by this documentation-only refresh. See [1.0.1 changes](CHANGELOG.md#101---unreleased).
+  run is implied by this documentation-only refresh. See [1.0.1 changes](CHANGELOG.md#101---2026-11-12).
 
 #### Earlier 1.0.0 Evidence
 
@@ -882,7 +981,7 @@ receipts. See [Verification Scope](docs/verification-1.0.0.md) for dated artifac
 remaining observations and the distinction between local checks and hosted CI.
 
 At the time of this historical snapshot the [CI matrix](.github/workflows/ci.yml) had added Python 3.15
-for Windows and Ubuntu, but those jobs had not yet run. See [current scope](#soulrun-103-local-qualification).
+for Windows and Ubuntu, but those jobs had not yet run. See [current scope](#soulrun-104-local-qualification).
 Historical build tables are retained in the [verification archive](docs/verification-1.0.0.md#readme-history-archive).
 
 </details>
@@ -908,6 +1007,8 @@ Test the wheel in a clean environment, not in the editable installation. See the
 
 ## Privacy and Local Files
 
+- **Redact diagnostics before sharing.** `--engine-info` includes the install path. `--json` may include run paths,
+  session IDs and request text. Share only the versions, error codes and synthetic examples needed to reproduce a problem.
 - Runtime records can contain user messages, human answers, tool output and business results. They are not encrypted
   by SoulRun; a checksum detects content changes but does not hide content or authenticate its author.
 - Keep run data, host logs, provider profiles and credentials outside source and release folders. Raw JUnit reports,
@@ -936,15 +1037,11 @@ Test the wheel in a clean environment, not in the editable installation. See the
   report, permits a new agent to continue recorded unfinished work. The original execution right is fenced first;
   this does not attest process exit. Restoring original-child continuation requires a separate review of protected
   event provenance and machine-state writes. Recorded or synthetic events test rules, not real-host qualification.
-- **A business gate a sub-agent pauses at is shown by SoulRun at the main conversation's next step.** The contract
-  has the main conversation call next-node once before it presents such a gate; that step writes the gate's menu and
-  serves it, in any host - SoulRun's own command line with `--host-tool agent=true` (as the SoulSkill bridge runs it),
-  SoulBot, an SDK host - so one answer to the presented business gate is accepted. A host's return report never writes
-  that menu or marks it shown; if the turn ends after the report but before the main next step, an answer is still held. A
-  model that presents the sub-agent's references without that next step shows a gate SoulRun has not counted as
-  shown: the human's first reply is not taken, the next step shows the gate, and the human answers once more.
-  This presentation rule does not authenticate original-child identity. The first menu explicitly combines business
-  choice and new-agent authorization; old wording or later loss requires another question, not implied consent.
+- **A sub-agent's return is not menu delivery.** In SoulBot, SDK hosts and the CLI with `--host-tool agent=true`,
+  the main conversation must [fetch and show the current question](#what-the-human-sees). Forwarding only a
+  sub-agent's references can force the person to answer again. One choice can cover a business decision and
+  a new agent only if the menu explicitly combines them. Ask separately if the original wording omitted the
+  handover or the agent was lost after the answer.
 - **A designated program that does not fit the request** is not forced to run: at Router.match the request can go
   to `no_match` and is answered directly, without a gate that asks the human first; the answer begins with a line
   saying no designated or scanned program matched. **After the human has chosen
@@ -1004,7 +1101,7 @@ Test the wheel in a clean environment, not in the editable installation. See the
   built, or the conversation went wrong in the slim form - carries SoulBot's opening instruction, so the model
   reads `main.aisop.json` itself and runs the engine's tools with its shell's `python`. Turns with a note about
   an interruption do not fall back.
-- **Tested platforms.** See [current local qualification](#soulrun-103-local-qualification) for Windows and Ubuntu.
+- **Tested platforms.** See [current local qualification](#soulrun-104-local-qualification) for Windows and Ubuntu.
   Local tests and documentation updates do not establish hosted CI or qualification for every host; macOS was not tested.
 - **Time zones on Windows.** When the model's provider names a zone for its usage-limit reset ("resets 2pm
   (America/New_York)"), the engine reads it with `zoneinfo`; when it cannot read that zone (no time-zone data, or a
@@ -1083,7 +1180,7 @@ This software is **experimental** and provided for **research and educational pu
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. [www.soulrun.dev](https://www.soulrun.dev/)
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.4. [www.soulrun.dev](https://www.soulrun.dev/)
 
 <a id="alignment-philosophy"></a>
 

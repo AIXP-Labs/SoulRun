@@ -61,6 +61,25 @@ def test_actual_cli_release_entry_is_read_only():
     assert snapshot(ROOT / 'src/soulrun') == before
 
 
+def test_manifest_source_cannot_store_a_private_path(bundle):
+    sync, root = bundle
+    re_record(sync, source='C:' + '/Us' + 'ers/synthetic/checkout')
+    before = snapshot(root)
+    result = sync.check_release()
+    assert any('home-folder' in item for item in result)
+    assert 'synthetic' not in repr(result)
+    assert snapshot(root) == before
+
+
+def test_manifest_check_errors_never_display_private_names(bundle, monkeypatch, capsys):
+    sync, _ = bundle
+    monkeypatch.setenv('SOULRUN_PRIVACY_WORDS', 'synthetic-owner')
+    (sync.ENGINE / 'synthetic-owner.txt').write_text('test', encoding='utf-8')
+    for option in ('--check', '--check-release'):
+        assert sync.main([option]) == 1
+        assert 'synthetic-owner' not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('form', [None, '', 'unknown', [], 1, False])
 def test_missing_or_unknown_source_form_is_not_a_legacy_fallback(bundle, form):
     sync, root = bundle

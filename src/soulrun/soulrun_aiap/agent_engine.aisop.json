@@ -6,7 +6,7 @@
       "axiom_0": "Human_Sovereignty_and_Wellbeing",
       "id": "soulrun_aiap.agent",
       "name": "soulrun_aiap",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "summary": "Execute the assigned entry-file main node and external-module descendants through the common inline loop. Never spawn another agent or answer gates. Return gates/results to main; resume with the authorized bootstrap and preserved context.",
       "description": "The standard sub-agent actor adapter for main.NodeLoop: same served AISOP, input/evidence/quality rules and Python serve/commit/frame path. Only ticket ownership and inline text transport differ. Scope comes from machine dispatch, not a path-prefix guess.",
       "flow_format": "mermaid",

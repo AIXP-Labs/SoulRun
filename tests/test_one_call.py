@@ -112,3 +112,42 @@ def test_a_humans_answer_to_a_gate_never_goes_on_the_command_line(soulrun, agent
     assert seen["text"] == "1 - 我的私人回答"
     import os
     assert not os.path.exists(seen["file"])                                # removed once the command was done
+
+
+@pytest.mark.parametrize('case', ['invalid_command', 'encoding', 'launch_error', 'timeout'])
+def test_answer_cleanup_covers_preparation_and_dispatch_errors(soulrun, tmp_path, monkeypatch, case):
+    from soulrun import _cmd
+    import subprocess
+    from pathlib import Path
+
+    marker = 'synthetic-answer'
+    monkeypatch.setattr(_cmd.tempfile, 'tempdir', str(tmp_path))
+
+    def fail(line, **kwargs):
+        assert case in {'launch_error', 'timeout'}
+        assert marker not in repr(line)
+        assert Path(line[line.index('--answer-file') + 1]).read_text(encoding='utf-8') == marker
+        if case == 'timeout':
+            raise subprocess.TimeoutExpired(line, 1)
+        raise OSError('synthetic launch error')
+
+    monkeypatch.setattr(_cmd.subprocess, 'run', fail)
+    expected = {'invalid_command': soulrun.UsageError, 'encoding': UnicodeEncodeError,
+                'launch_error': OSError, 'timeout': soulrun.SoulRunError}
+    with pytest.raises(expected[case]) as error:
+        soulrun(cmd='unknown' if case == 'invalid_command' else 'gate-answer',
+                answer=marker + '\ud800' if case == 'encoding' else marker)
+    if case in {'invalid_command', 'timeout'}:
+        assert error.value.code == ('UNKNOWN_CMD' if case == 'invalid_command' else 'CMD_TIMEOUT')
+    assert not list(tmp_path.glob('soulrun-answer-*'))
+
+
+def test_invalid_switch_value_is_never_in_the_error(soulrun, monkeypatch):
+    from soulrun import _api
+    name = 'SOULRUN_SLIM_PROGRAM'
+    marker = 'synthetic-switch-value'
+    monkeypatch.setenv(name, marker)
+    for value in (None, marker):
+        with pytest.raises(soulrun.UsageError) as error:
+            _api.switch_given(value, name, 'slim_program')
+        assert error.value.code == 'SWITCH_INVALID' and marker not in str(error.value)

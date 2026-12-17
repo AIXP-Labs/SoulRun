@@ -161,8 +161,8 @@ def _read_message(args) -> str | None:
         except OSError as exc:
             moved = (" - a file an earlier turn read was moved into its run's folder (_soulrun/message.<n>.txt): write "
                      "the words to it again, or pass --keep-message-file" if isinstance(exc, FileNotFoundError) else "")
-            raise UsageError("MESSAGE_FILE_UNREADABLE", f"cannot read {args.user_message_file}: {exc}{moved}",
-                             field="user_message_file", expected="a readable UTF-8 file") from exc
+            raise UsageError("MESSAGE_FILE_UNREADABLE", f"cannot read message file ({type(exc).__name__}){moved}",
+                             field="user_message_file", expected="a readable UTF-8 file") from None
         return _decode(data, "user_message_file")
     return None
 
@@ -174,7 +174,7 @@ def _host_tools(items: list[str] | None) -> dict | None:
     for item in items:
         name, sep, value = item.partition("=")
         if not sep or value.strip().lower() not in ("true", "false"):
-            raise UsageError("HOST_TOOL_INVALID", f"--host-tool {item!r}", field="host_tool", expected="NAME=true or NAME=false")
+            raise UsageError("HOST_TOOL_INVALID", "invalid --host-tool option", field="host_tool", expected="NAME=true or NAME=false")
         tools[name.strip()] = value.strip().lower() == "true"
     return tools
 
@@ -217,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:                          # with --json a caller parses standard error: never a bare traceback
         if not as_json:
             raise
-        return _fail(SoulRunError("INTERNAL", f"{type(exc).__name__}: {exc}", expected="a report of this failure"), True)
+        return _fail(SoulRunError("INTERNAL", type(exc).__name__, expected="a report of this failure"), True)
 
 
 def _main(arguments: list[str], as_json: bool) -> int:

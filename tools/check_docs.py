@@ -238,9 +238,17 @@ def scan_file(path: Path, root: Path = ROOT, cache: dict[Path, set[str]] | None 
     except UnicodeDecodeError:
         return [Finding(name, 1, "encoding", "not valid UTF-8")]
     blocks, unclosed, visible = _fences(text)
-    findings = []
-    if privacy_rules.contains_private_word(text):
-        findings.append(Finding(name, 1, "local-id", "private build marker"))
+    findings = _privacy_findings(name, text)
+    seen = set(findings)
+    # Decoded newlines must not change source line numbers. Keep the full raw scan for multi-line matches.
+    for number, line in enumerate(text.split("\n"), 1):
+        for view in privacy_rules.scan_views(line):
+            if view != line:
+                for item in _privacy_findings(name, view):
+                    finding = Finding(name, number, item.kind, item.detail)
+                    if finding not in seen:
+                        findings.append(finding)
+                        seen.add(finding)
     if unclosed is not None:
         findings.append(Finding(name, unclosed, "fence", "unterminated fenced code block"))
     for opening, language, body in blocks:
@@ -249,18 +257,6 @@ def scan_file(path: Path, root: Path = ROOT, cache: dict[Path, set[str]] | None 
                 ast.parse(body)
             except SyntaxError as exc:
                 findings.append(Finding(name, opening + (exc.lineno or 1), "python", "invalid fenced Python"))
-    for label, pattern in _SECRET_PATTERNS.items():
-        findings += [Finding(name, _line_number(text, m.start()), "secret", label) for m in pattern.finditer(text)]
-    kept: list[tuple[int, int]] = []                       # one finding a path, though two rules may see it
-    for start, end in sorted((m.start(), m.end()) for pattern in _LOCAL_PATHS for m in pattern.finditer(text)):
-        if not kept or start >= kept[-1][1]:
-            kept.append((start, end))
-    findings += [Finding(name, _line_number(text, start), "local-path", "machine-specific absolute path") for start, _ in kept]
-    findings += [Finding(name, _line_number(text, at), "email", "unapproved e-mail address")
-                 for _, at in privacy_rules.emails(text)]
-    for kind, pattern, detail in (("secret", privacy_rules.URL_USERINFO, "URL user information"),
-                                  ("local-id", privacy_rules.PERSONAL_SID, "personal SID")):
-        findings += [Finding(name, _line_number(text, m.start()), kind, detail) for m in pattern.finditer(text)]
     visible = _blank(_CODE_SPAN_RE, _blank(_HTML_COMMENT_RE, visible))   # a link in code or in a comment is not one
     targets = [(m, _INLINE_LINK_RE) for m in _INLINE_LINK_RE.finditer(visible)]
     targets += [(m, _REFERENCE_LINK_RE) for m in _REFERENCE_LINK_RE.finditer(visible)]
@@ -285,6 +281,25 @@ def scan_file(path: Path, root: Path = ROOT, cache: dict[Path, set[str]] | None 
         elif fragment and destination.is_file() and destination.suffix.lower() in DOC_SUFFIXES \
                 and fragment not in anchors(destination, cache):
             findings.append(Finding(name, line, "anchor", f"missing fragment: {privacy_rules.safe_label(target)}"))
+    return findings
+
+
+def _privacy_findings(name: str, text: str) -> list[Finding]:
+    findings = []
+    if privacy_rules.contains_private_word(text):
+        findings.append(Finding(name, 1, "local-id", "private build marker"))
+    for label, pattern in _SECRET_PATTERNS.items():
+        findings += [Finding(name, _line_number(text, m.start()), "secret", label) for m in pattern.finditer(text)]
+    kept: list[tuple[int, int]] = []                       # one finding a path, though two rules may see it
+    for start, end in sorted((m.start(), m.end()) for pattern in _LOCAL_PATHS for m in pattern.finditer(text)):
+        if not kept or start >= kept[-1][1]:
+            kept.append((start, end))
+    findings += [Finding(name, _line_number(text, start), "local-path", "machine-specific absolute path") for start, _ in kept]
+    findings += [Finding(name, _line_number(text, at), "email", "unapproved e-mail address")
+                 for _, at in privacy_rules.emails(text)]
+    for kind, pattern, detail in (("secret", privacy_rules.URL_USERINFO, "URL user information"),
+                                  ("local-id", privacy_rules.PERSONAL_SID, "personal SID")):
+        findings += [Finding(name, _line_number(text, m.start()), kind, detail) for m in pattern.finditer(text)]
     return findings
 
 
@@ -358,7 +373,7 @@ def readme_footer_findings(name: str, text: str, version: str) -> list[Finding]:
     rows = _table_rows(footer.split(rule["sections"][0])[0])
     names = tuple(re.match(r"\[([^\]]+)\]", row[0]).group(1) for row in rows)
     if names != PROJECTS:
-        problem(f"the project table lists {', '.join(names)}; expected {', '.join(PROJECTS)}")
+        problem(f"the project table lists {privacy_rules.safe_label(', '.join(names))}; expected {', '.join(PROJECTS)}")
     marked = [row for row in rows if rule["marker"] in row[1]]
     if len(marked) != 1 or not marked[0][0].startswith("[SoulRun]"):
         problem(f"exactly one row, SoulRun's, must carry {rule['marker']}")
@@ -496,6 +511,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     paths = None
     if args:
+        if any(path.is_symlink() or not _public_path(path, ROOT) for path in map(Path, args)):
+            print("docs: expected a public path inside this checkout", file=sys.stderr)
+            return 2
         missing = [a for a in args if not Path(a).exists()]
         if missing:
             names = ', '.join(privacy_rules.safe_label(Path(arg).name) for arg in missing)

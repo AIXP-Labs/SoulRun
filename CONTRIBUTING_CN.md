@@ -10,9 +10,9 @@
 >
 > 此政策未来会重新审视。
 
-> **阶段状态（V1.0.3）**
+> **阶段状态（V1.0.4）**
 >
-> SoulRun 当前版本：V1.0.3，见[变更记录](CHANGELOG.md#103---released-2026-12-12)；内置引擎版本为 1.0.3。下方流程描述的是**目标**开发模型。初期决策由 AIXP Labs 核心维护者做出；社区讨论窗口将随贡献者基数增长而扩大。
+> SoulRun 当前版本：V1.0.4，见[变更记录](CHANGELOG.md#104---released-2026-12-16)；内置引擎版本为 1.0.4。下方流程描述的是**目标**开发模型。初期决策由 AIXP Labs 核心维护者做出；社区讨论窗口将随贡献者基数增长而扩大。
 
 ## 如何贡献
 
@@ -125,17 +125,22 @@ SoulRun 自己代码的覆盖率（配置在 `pyproject.toml`：`src/soulrun`，
 再 `python -m coverage report`。这样量不到 `tools/` 下的工具：配置只包含 `src/soulrun`，而且有几组工具的测试是把仓库复制到
 临时目录、在另一个进程里运行工具。
 
+从审过的公开文件清单构建，勿直接使用含本地试验的工作树。输出目录为空不代表输入干净：
+`tests/` 下未跟踪的测试也可能进入源码包。去掉归档唯一顶层目录前缀、单列生成的 `PKG-INFO` 后，
+将源码包的每个路径及 SHA-256 与清单核对。另将 `PKG-INFO` 与 wheel 的 `METADATA` 比对。
+用同一工具链从源码包再构建 wheel，并对照安装文件；不能以版本相同代替文件核对。
+
 改动安装包时用 Python 3.12 和新的输出目录。下面是 Ubuntu 的 Bash 示例，每步失败都应停止。
 Windows 见[构建与产物验证](INSTALL.md#七构建与产物验证)中的 PowerShell 示例。
 
 ```bash
 python -m pip install -e ".[release]"
 python -m build --outdir release-dist
-python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
-python -m twine check --strict release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+python tools/check_dist.py release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
+python -m twine check --strict release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
 check=$(mktemp -d) || exit 1
 python -m venv "$check"
-"$check/bin/python" -m pip install "release-dist/soulrun-1.0.3-py3-none-any.whl[dev]"
+"$check/bin/python" -m pip install "release-dist/soulrun-1.0.4-py3-none-any.whl[dev]"
 "$check/bin/python" -m soulrun --version
 "$check/bin/python" -m soulrun --verify-engine
 SOULRUN_TEST_INSTALLED=1 "$check/bin/python" -m pytest -rs
@@ -157,7 +162,7 @@ SoulRun 自己的文件有一项测试在查，文档由 `tools/check_docs.py` �
 额外的非秘密标识、不把它们写进源码，可在运行时传进去：
 
 ```bash
-SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py release-dist/soulrun-1.0.3-py3-none-any.whl release-dist/soulrun-1.0.3.tar.gz
+SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py release-dist/soulrun-1.0.4-py3-none-any.whl release-dist/soulrun-1.0.4.tar.gz
 ```
 
 命令历史和进程环境可能保留值，示例里绝不放真实令牌。ignore 不移除已跟踪文件，也不替代内容审查。
@@ -183,6 +188,15 @@ SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py release-dist/soul
 - 测试数量必须标注日期，并与支持版本政策或行为保证分开表述。
 - 不得发布凭据、用户数据、本机绝对路径、运行数据或含隐私内容的截图。
 
+在源码根目录做定向检查，先运行 `python tools/check_docs.py`，再运行：
+
+```bash
+python -m pytest -q tests/test_docs.py tests/test_readme_alignment.py tests/test_readme_footer_inputs.py tests/test_examples.py tests/test_project_metadata.py
+```
+
+修改随包说明后，在全新 wheel 环境中对照 `python -m soulrun` 和 `python -c "import soulrun; print(soulrun().text)"`。
+两者均不需要模型。制品长说明应与转换链接后的 README 比对，不以本地可编辑安装为准。定向检查不能代替发布全量。
+
 权威源和生成记录边界见[文档地图](docs/README.md)。
 
 ### 双语要求
@@ -190,13 +204,13 @@ SOULRUN_PRIVACY_WORDS="<词>,<词>" python tools/check_dist.py release-dist/soul
 对齐带日期的证据和限制，不只对齐标题。配置 CI 不等于实测结果；版本或运行摘要未变，不代表旧制品已经包含新 README。
 记录受影响检查，核验新发布制品前在新目录重建。
 
-仓库测试覆盖SDK、CLI和包装；独立Engine测试另行维护，不随已装引擎发布，记录实际跑了哪一套。
-`guide.txt`也是面向调用者的文档，由无参API/CLI格式化交出，不是从`GUIDE.md`生成。
+仓库测试覆盖 SDK、CLI 和包装；独立引擎测试另行维护，不随已装引擎发布。记录实际跑了哪一套。
+`guide.txt` 也是面向调用者的文档，由无参 API 和命令行格式化后返回，不是从 `GUIDE.md` 生成。
 不为润色文字改动可执行契约、许可语义或冻结的治理字段。
 
-README、CONTRIBUTING 与 DEPENDENCIES 维护中英文对照版本；SECURITY、文档地图与发布说明（`docs/release-1.0.0.md`）在同一文件中
-包含两种语言；GUIDE 和 INSTALL 用中文写；GOVERNANCE、CODE_OF_CONDUCT、CHANGELOG、示例的 README（`examples/README.md`）和
-`docs/guide/` 下的指南用英文写。共享事实发生变化时必须保持两个语言表面一致。
+README、CONTRIBUTING 与 DEPENDENCIES 分别维护中英文版本；SECURITY、文档地图与 1.0.0 发布说明在同一文件中包含两种语言。
+CHANGELOG 的新增条目用中英文写，历史条目保留原文。GUIDE 和 INSTALL 用中文写；GOVERNANCE、CODE_OF_CONDUCT、
+示例说明（`examples/README.md`）和 `docs/guide/` 下的指南用英文写。共享事实发生变化时须同步更新两种语言的说明。
 Issue 可使用任一语言。
 
 ## 行为准则
@@ -211,4 +225,4 @@ Copyright 2026 AIXP Labs AIXP.dev | SoulRun.dev
 
 ---
 
-Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.3. www.soulrun.dev
+Align Axiom 0: Human Sovereignty and Wellbeing. Version: SoulRun V1.0.4. www.soulrun.dev

@@ -68,6 +68,8 @@ packages = ["src/soulrun"]
 # The engine carries only its runtime files (tools/clean_engine.py); the three patterns below are a guard, the same
 # list tools/sync_engine.py calls "not installed".
 exclude = [
+    # A source template is not runtime data. A negated ignore rule can match inside an ignored parent.
+    "**/.env.example",
     "src/soulrun/soulrun_aiap/tests",
     "src/soulrun/soulrun_aiap/RELEASE*",
     "src/soulrun/soulrun_aiap/pytest.ini",
@@ -77,6 +79,8 @@ exclude = [
 ]
 
 [tool.hatch.build.targets.sdist]
+# Do not descend into ignored directories to pick up a nested .env.example.
+skip-excluded-dirs = true
 include = [
     "/src",
     "/tests",
@@ -109,7 +113,7 @@ exclude = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # pytest-timeout (the dev extra): a test that hangs - a subprocess waiting forever - fails after 5 minutes instead of
-# holding the run until CI's job limit. The slowest test today takes well under a minute.
+# holding the run until CI's job limit. A per-test timeout is not a performance guarantee.
 timeout = 300
 
 [tool.ruff]

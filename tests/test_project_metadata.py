@@ -23,6 +23,23 @@ def test_soulrun_has_no_runtime_dependencies():
     assert PYPROJECT["project"]["dependencies"] == []
 
 
+@pytest.mark.parametrize("name", ["DEPENDENCIES.md", "DEPENDENCIES_CN.md"])
+def test_dependency_tables_match_the_build_and_ci(name):
+    document = (ROOT / name).read_text(encoding="utf-8")
+    entries = re.findall(r"^\| `(\w+)` \| (\S+) \| `([^`]+)` \|", document, re.M)
+    expected = PYPROJECT["project"]["optional-dependencies"]
+    assert sorted((group, pkg + spec) for group, pkg, spec in entries) == sorted(
+        (group, dep) for group, deps in expected.items() for dep in deps
+    )
+    for requirement in PYPROJECT["build-system"]["requires"]:
+        assert f"`{requirement}`" in document
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    actions = re.findall(r"^\s*uses:\s+(\S+)@([a-f0-9]{40}) # (\S+)$", workflow, re.M)
+    assert actions and len(actions) == len(re.findall(r"^\s*uses:", workflow, re.M))
+    documented = re.findall(r"^\| (actions/\S+) \| (\S+) \| `([a-f0-9]{40})` \|", document, re.M)
+    assert sorted(documented) == sorted({(action, version, pin) for action, pin, version in actions})
+
+
 def test_release_metadata_uses_project_publisher_identity():
     assert PYPROJECT["project"]["authors"] == [
         {"name": "SoulRun.dev", "email": "noreply@SoulRun.dev"},

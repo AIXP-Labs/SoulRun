@@ -45,6 +45,22 @@ def test_policy_mutations_cannot_be_accepted(name, change):
         docs._assert_ecosystem_policy(name, mine, theirs, package)
 
 
+def test_unversioned_host_policy_keeps_its_domain_and_both_sharing_sections():
+    name = 'SECURITY.md'
+    mine, theirs, package = policy(name)
+    theirs['last_line'] = 'Align Axiom 0: Human Sovereignty and Wellbeing. www.soulbot.dev'
+    docs._assert_ecosystem_policy(name, mine, theirs, package)
+    for heading in ('## Before sharing a workspace or package', '## 共享工作区或软件包前'):
+        assert heading in theirs['headings']
+        with pytest.raises(AssertionError):
+            docs._assert_ecosystem_policy(name, mine.replace(heading + '\n', '', 1), theirs, package)
+    for tail in ('www.soulbot.dev.example', 'www.soulbot.dev changed',
+                 'Version: SoulBot V1.2. www.soulbot.dev', 'Version: SoulRun V1.2.3. www.soulbot.dev'):
+        theirs['last_line'] = 'Align Axiom 0: Human Sovereignty and Wellbeing. ' + tail
+        with pytest.raises(AssertionError):
+            docs._assert_ecosystem_policy(name, mine, theirs, package)
+
+
 def neutral_recorder(tmp_path, monkeypatch):
     """Only synthetic source/documents; no real environment or credentials enter the fixture."""
     root = tmp_path / 'host'

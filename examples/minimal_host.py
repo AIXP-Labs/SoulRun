@@ -21,7 +21,9 @@ standard input - never on the command line, where the process list and the shell
 from __future__ import annotations
 
 import sys
+from hashlib import sha256
 from pathlib import Path
+from unicodedata import category
 
 import soulrun
 from soulrun import host
@@ -50,6 +52,49 @@ def one_turn(message: str, *, session_id: str) -> soulrun.Ctx:
     if state["run_state"] == "WAITING_USER" or host.open_question(ctx.cache_dir):
         print("-- the run is waiting for the human; call one_turn(answer, session_id=...)")
     return ctx
+
+
+def show_bound_menu(cache_dir, question_id, reference, preview, *, stream, confirmed):
+    """Optional local terminal path for a host that owns the preview and the current gate receipt.
+
+    Both callbacks belong to the host, never the model. The host serializes the turn. No user
+    decision is submitted here. Use only with a versioned menu from this run's pause result.
+    """
+    store = host.engine("lib.run_store").RunStore(cache_dir)
+    history = host.engine("lib.menu_history")
+
+    def frame():
+        index = store.read_index()
+        current = index["gate"]
+        if (index["run_state"] != "WAITING_USER" or not question_id or current["question_id"] != question_id
+                or current.get("delivered_at") or current.get("answered_at")):
+            raise RuntimeError("Expected an undelivered current question")
+        gate = store.read_json(store.gate_path(question_id))
+        if (gate["question_id"] != question_id or gate.get("delivered_at") or gate.get("answered_at")
+                or gate["node"] != current["node"]):
+            raise RuntimeError("Question changed")
+        name = f"menu.{question_id}.txt"
+        menu = store.read_bytes(store.public_dir / name)
+        expected = f"⟦engine:{store.cache_dir.name}/{name[:-4]}.{sha256(menu).hexdigest()}.txt⟧"
+        if reference != expected or reference != history.current_refs(cache_dir, name)[0]:
+            raise RuntimeError("Not the current immutable menu")
+        text = preview()
+        page = text + "\n\n" + menu.decode("utf-8")
+        if (not text.strip() or "⟦engine:" in page or any(
+                ch != "\n" and category(ch) in {"Cc", "Cf", "Cs"} for ch in page)):
+            raise RuntimeError("Expected complete printable terminal text")
+        return index, gate, page
+
+    if not stream.isatty():
+        raise RuntimeError("An interactive terminal is required")
+    before = frame()
+    page = before[2]
+    if stream.write(page) != len(page):
+        raise OSError("Incomplete terminal output")
+    stream.flush()
+    if confirmed(page) is not True or frame() != before:
+        raise RuntimeError("Terminal display not confirmed or question changed")
+    return host.after_turn(cache_dir, page, response_persisted=False)
 
 
 def read_message(source: str) -> str:

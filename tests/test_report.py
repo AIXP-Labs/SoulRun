@@ -14,6 +14,87 @@ from helpers import HOST, QUESTION, commit, route_payload, take_node
 REPORT = "**执行报告**\n\n" + "完整的执行报告正文。" * 4000 + "\n\n结尾。"       # long enough to need paging
 
 
+@pytest.mark.parametrize("prefix, suffix", [
+    ("计数如下：", ""), ("Counts: ", ""), ("", "."), ("| ", " |"),
+])
+def test_malformed_report_count_points_to_clause_boundary_not_an_atomic_id(prefix, suffix):
+    from soulrun import _engine
+
+    guard = _engine.load("lib.source_support").public_diagnostics
+    pair = "Group/unit.Summary@1: source_verified: labelled=3, checked=2"
+    proof = dict(labelled=0, source_verified=0, claim_ids=[])
+    row = dict(node="Group/unit.Summary", visit=1, labelled=3, source_verified=2, claim_ids=["C1", "C2"])
+
+    def check(text):
+        return guard(dict(node="Engine.execute-report", user_summary=text), proof, upstream=[row], visit=1)
+
+    [issue] = check("Header\n" + prefix + pair + suffix)
+    assert issue["code"] == "SOURCE_VERIFICATION_UNBOUND"
+    assert "user_summary lines [2]" in issue["text"]
+    assert "own line" in issue["text"] and "claim_id" not in issue["text"]
+    assert "not a semantic falsehood verdict" in issue["text"]
+    assert check("Counts:\n" + pair) == check("计数如下；" + pair + "。") == []
+    [wrong] = check(pair.replace("checked=2", "checked=3"))
+    assert wrong["code"] == issue["code"] and "exactly one machine proof" in wrong["text"]
+    [mixed] = check("Counts: " + pair + "\nC9 is source_verified")
+    assert mixed["code"] == issue["code"]
+    assert "own line" in mixed["text"] and "exact atomic ID" in mixed["text"]
+
+
+@pytest.mark.parametrize("line, warn", [
+    ("| C1 source_verified | **67.25%** derived | C2 source_verified |", False),
+    ("| C1 source_verified | 31.5 |", False),
+    ("| C1 source_verified | 15% |", False),
+    ("| C1 source_verified | 12.5% | Unknown source_verified |", True),
+    ("| C1 | source_verified | **67.25%** |", True),
+    ("| C1 | unknown source_verified |", True),
+    ("| C1 source_verified | source_verified |", True),
+    ("| `source_verified` | **2** |", False),
+    ("| `source_verified` | **12** |", True),
+    ("| source_verified | 2.5% |", True),
+    ("| C1 source_verified | 47 |", True),
+    ("| C1 source_verified: 4 | 12.5% |", True),
+    ("| C1 source_verified | **67.25%** | source_verified: 4 |", True),
+    ("| C1 source_verified | 67% | Other@1/C1 source_verified |", True),
+    ("| Summary@1/C1 source_verified | 67% |", False),
+    ("| Summary@2/C1 source_verified | 67% |", True),
+    ("| C1 source_verified | 67% | C1 source_verified: labelled=2, checked=2 |", True),
+    ("| C1 source_verified | 2 | Bogus source_verified |", True),
+    ("| source_verified | 2 | C3 source_verified |", True),
+    ("| C1 source_verified | **67.25%** | C1 source_verified | 99 |", True),
+    ("| C1 source_verified | C2 | source_verified |", True),
+    ("source_verified | 2", False),
+    ("source_verified | 3", True),
+    ("C1 source_verified | 67.5%", True),
+    ("| C1 source_verified | 67.5% | unknown source_verified | 9 |", True),
+    ("| C1 source_verified | 67.5% | Unknown@1/C2 source_verified |", True),
+    ("| `source_verified` | **0** |", True),
+    ("| C1 source_verified | 67.5% | source_verified: labelled=2, checked=1 |", True),
+    ("| C1 source_verified | 67.5% | source_verified | 0 |", True),
+    ("| C1 source_verified | 1.2% | C1@2/C1 source_verified |", True),
+    ("| Unknown source_verified | 2 |", True),
+    ("| Other@1/C1 source_verified | 2 |", True),
+    ("| C1 source_verified | 2 |", False),
+    ("| C2 source_verified | 2 | C3 source_verified | 2 |", True),
+    ("| `source_verified` | **2** | `source_verified` | **3** |", True),
+    ("| source_verified | 2.5 |", True),
+    ("| source_verified | 2% |", True),
+    ("| source_verified | **2** |", False),
+    ("| source_verified: labelled=2, checked=2 |", True),
+    ("| C1 source_verified | 67% | C1 source_verified: 999 |", True),
+    (r"| C1 source_verified \| 3 | unknown source_verified |", True),
+])
+def test_source_table_cell_binding(line, warn):
+    from soulrun import _engine
+
+    guard = _engine.load("lib.source_support").public_diagnostics
+    proof = dict(labelled=2, source_verified=2, claim_ids=["C1", "C2"])
+    issues = guard(dict(node="Summary", user_messages=[line]), proof, visit=1)
+    assert [i["code"] for i in issues] == (["SOURCE_VERIFICATION_UNBOUND"] if warn else [])
+    if issues:
+        assert "user_messages[0] lines [1]" in issues[0]["text"]
+
+
 def _cli(capsys, *arguments) -> tuple[int, str, str]:
     from soulrun import cli
     code = cli.main(list(arguments))

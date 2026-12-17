@@ -213,12 +213,19 @@ def check_release() -> list[str]:
     try:
         if any(_release_link(path) for path in (ENGINE, MANIFEST)):
             return ["release root/manifest link or reparse point refused"]
-        record = json.loads(MANIFEST.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+        raw = MANIFEST.read_bytes()
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
         if not isinstance(record, dict) or record.get("source_form") not in ("canonical", "legacy-clean"):
             return ["missing or unknown source_form; no legacy fallback"]
+        check_dist._privacy("engine_manifest.json", raw, problems)
+        if problems:
+            return problems
+        if check_dist.privacy_rules.sensitive_label(str(record.get("source", ""))):
+            return ["private source description in engine_manifest.json"]
         files = record.get("files")
         if not isinstance(files, dict) or not files or any(
-                not _release_name(n) or not isinstance(d, str) or not re.fullmatch(r"[0-9a-f]{64}", d)
+                not _release_name(n) or check_dist.privacy_rules.sensitive_label(n)
+                or not isinstance(d, str) or not re.fullmatch(r"[0-9a-f]{64}", d)
                 for n, d in files.items()):
             return ["invalid or empty release file map"]
         if not isinstance(record.get("source"), str) or not record["source"].strip():
@@ -226,12 +233,15 @@ def check_release() -> list[str]:
         actual = {}
         for path in [ENGINE, MANIFEST, *sorted(ENGINE.rglob("*"))]:
             if _release_link(path):
-                problems.append(f"release source link/reparse point refused: {path.name}")
+                problems.append("release source link/reparse point refused")
                 continue
             if path == ENGINE or path == MANIFEST or not path.is_file():
                 continue
             relative = path.relative_to(ENGINE).as_posix()
             if "__pycache__" in path.relative_to(ENGINE).parts or path.suffix in {".pyc", ".pyo"}:
+                continue
+            if check_dist.privacy_rules.sensitive_label(relative) or check_dist.privacy_rules.private_file(relative):
+                problems.append("private release source name refused")
                 continue
             runtime_kind = clean_engine.kept(relative) or relative in {"LICENSE", "NOTICE"}
             if not path.resolve().is_relative_to(ENGINE.resolve()) or not runtime_kind:
@@ -269,7 +279,7 @@ def check_release() -> list[str]:
             return ["canonical source identity cannot be declared legacy-clean"]
         return clean_engine.check(ENGINE)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, SyntaxError, SystemExit) as exc:
-        return [f"release source cannot be verified: {exc}"]
+        return [f"release source cannot be verified ({type(exc).__name__})"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -283,22 +293,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--canonical", action="store_true", help="accept a verified canonical tree without text cleaning")
     args = parser.parse_args(argv)
 
+    if args.check or args.check_release:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from privacy_rules import safe_label
+
     if args.check_release:
         problems = check_release()
         for line in problems:
-            print(f"PROBLEM: {line}")
+            print(f"PROBLEM: {safe_label(line)}")
         if not problems:
             recorded = json.loads(MANIFEST.read_text(encoding="utf-8"))
             print(f"release {recorded['source_form']} | {recorded['file_count']} files | OK (read-only)")
         return 1 if problems else 0
 
     if args.check:
-        problems = check()
+        try:
+            problems = check()
+            recorded = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.is_file() else {}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"engine check failed ({type(exc).__name__})")
+            return 1
         for line in problems:
-            print(line)
-        recorded = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.is_file() else {}
-        print(f"engine {recorded.get('engine_version')} | {recorded.get('file_count')} files | "
-              f"{'OK' if not problems else str(len(problems)) + ' problem(s)'}")
+            print(safe_label(line))
+        print(safe_label(f"engine {recorded.get('engine_version')} | {recorded.get('file_count')} files | "
+                         f"{'OK' if not problems else str(len(problems)) + ' problem(s)'}"))
         return 1 if problems else 0
 
     if not args.label:

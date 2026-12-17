@@ -6,18 +6,18 @@
       "axiom_0": "Human_Sovereignty_and_Wellbeing",
       "id": "soulrun_aiap.main",
       "name": "soulrun_aiap",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "loading_mode": "node",
       "soulrun_source": {
         "main.aisop.json": {
-          "sha256": "bfc8618801d11c522cd71d203ca324b077f3c1f80997700e989e180bed286041",
+          "sha256": "09a76e5f03f73b1a6e5820fb6fddb9981ee3bf13bd235095962025c9c276a876",
           "engine_id": "soulrun_aiap.main"
         },
         "agent_engine.aisop.json": {
-          "sha256": "18b72d0c6907c6a04b783a367ccdc8979337ebbafb7c14669213b56ad99603a4",
+          "sha256": "dcb16682adf2cc42fa505c84fe81da5755ad66ca3d207ee1915e5935ceb6ffe3",
           "engine_id": "soulrun_aiap.agent"
         },
-        "engine_version": "1.0.3",
+        "engine_version": "1.0.4",
         "generator": "tools/build_engine_node.py",
         "rule": "every text below is the engine's own text, copied verbatim; only the arrangement is SoulRun's"
       },

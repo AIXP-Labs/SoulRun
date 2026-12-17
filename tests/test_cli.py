@@ -110,6 +110,35 @@ def test_a_doubt_is_printed_as_a_question_and_is_not_an_error(agent, subprocess_
     assert not (agent / ".soulrun_cache" / ".execution_cache").exists()
 
 
+def test_rejected_file_tool_and_command_values_do_not_leak(agent, subprocess_env):
+    marker = 'synthetic-private-value'
+    for code, args in (
+        ('MESSAGE_FILE_UNREADABLE', ['--user-message-file', str(agent / marker)]),
+        ('HOST_TOOL_INVALID', ['--user-message-stdin', '--host-tool', 'agent=' + marker]),
+        ('UNKNOWN_CMD', ['--cmd', marker]),
+    ):
+        for end in ([], ['--json']):
+            done = cli(subprocess_env, agent, *args, *end, stdin='synthetic')
+            assert done.returncode == 2 and not out(done)
+            assert marker not in err(done) and code in err(done)
+            if end:
+                assert json.loads(err(done))['error']['code'] == code
+
+
+def test_internal_json_failure_reports_the_type_not_the_payload(soulrun, monkeypatch, capsys):
+    from soulrun import cli as entry
+
+    def fail(*_):
+        raise ValueError('synthetic-private-value')
+
+    monkeypatch.setattr(entry, '_main', fail)
+    assert entry.main(['--json']) == 1
+    output = capsys.readouterr()
+    record = json.loads(output.err)['error']
+    assert record['code'] == 'INTERNAL' and 'ValueError' in record['message']
+    assert 'synthetic-private-value' not in output.err and not output.out
+
+
 def test_printing_stays_under_the_cap_and_names_the_file_when_the_program_does_not_fit(agent, subprocess_env, soulrun):
     from soulrun import _render
     cap = _render.print_cap()

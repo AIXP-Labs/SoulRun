@@ -54,7 +54,7 @@ class CmdResult:
 
 def script(cmd: str):
     if cmd not in COMMANDS:
-        raise UsageError("UNKNOWN_CMD", f"unknown cmd {cmd!r}", field="cmd", expected=sorted(COMMANDS))
+        raise UsageError("UNKNOWN_CMD", "unknown engine command", field="cmd", expected=sorted(COMMANDS))
     return _engine.TOOLS_DIR / COMMANDS[cmd]
 
 
@@ -86,18 +86,18 @@ def run(cmd: str, *, cache_dir=None, stdin: str | None = None, payload: Any = No
         stdin = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         options.setdefault("payload_stdin", True)
     answer_file = None
-    if options.get("answer") is not None:
-        # A human's answer never goes on a command line, where the process list and shell history show it: it is
-        # handed over in a file only this user can read, removed as soon as the command is done.
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", prefix="soulrun-answer-", delete=False) as handle:
-            handle.write(str(options.pop("answer")))
-        answer_file = options["answer_file"] = handle.name
-    line = argv(cmd, cache_dir=cache_dir, args=args, **options)
     try:
-        done = subprocess.run(line, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise SoulRunError("CMD_TIMEOUT", f"{cmd} did not finish within {timeout} s and was stopped", field="timeout",
-                           expected="a longer timeout, or None to wait as long as it takes") from None
+        if options.get("answer") is not None:
+            # Only the path goes on the command line. Track it before writing: encoding, closing or argv can fail.
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", prefix="soulrun-answer-", delete=False) as handle:
+                answer_file = options["answer_file"] = handle.name
+                handle.write(str(options.pop("answer")))
+        line = argv(cmd, cache_dir=cache_dir, args=args, **options)
+        try:
+            done = subprocess.run(line, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise SoulRunError("CMD_TIMEOUT", f"{cmd} did not finish within {timeout} s and was stopped", field="timeout",
+                               expected="a longer timeout, or None to wait as long as it takes") from None
     finally:
         if answer_file is not None:
             with contextlib.suppress(OSError):
